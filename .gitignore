@@ -8,6 +8,7 @@ docs/
 tests/
 slurm/
 logs/
+figs/
 
 *.slurm
 *.sh
