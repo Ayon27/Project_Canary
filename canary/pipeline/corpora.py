@@ -1,5 +1,6 @@
 """Stage corpora: T0, null and background streams; each work is copied `repetition` times into random article gaps."""
 import itertools
+import os
 import random
 
 import numpy as np
@@ -84,4 +85,6 @@ def run(c):
         copies_split_wholework_droppedtail=pos))
     write_json(out(c, "corpora", "copies.json"), spans)
     np.save(out(c, "corpora", "null_stream.npy"), null)
-    np.save(out(c, "corpora", "T0_stream.npy"), t0)  # written last: marks the stage as done
+    with open(out(c, "corpora", "T0_stream.npy.tmp"), "wb") as f:
+        np.save(f, t0)
+    os.replace(f.name, out(c, "corpora", "T0_stream.npy"))  # written last: marks the stage as done
