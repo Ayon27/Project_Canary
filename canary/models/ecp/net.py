@@ -1,8 +1,4 @@
-"""ECP Transformer (arXiv:2412.06106), from the authors' code.
-
-Bf16-safe: mask values follow the dtype of the filled tensor; rotary angles, cos and sin are fp32.
-Bit-identical to the original in fp32, with the same parameter names.
-"""
+"""ECP Transformer (arXiv:2412.06106), authors' code made bf16-safe; identical in fp32."""
 import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat

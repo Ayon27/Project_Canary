@@ -1,5 +1,4 @@
-"""ECP training loop, following ECPTransformer_main.py, with DDP, bf16/TF32 and resumable checkpoints."""
-import csv
+"""ECP training (authors' ECPTransformer_main.py) with DDP, bf16 and resume."""
 import math
 import os
 import time
@@ -11,15 +10,15 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from ...utils import write_json
+from ...utils import append_csv, truncate_csv, write_json
 from .evaluate import DEVICE, eval_ppl, eval_tokens, reduce_sum
 from .net import build
 
 RESUME_KEYS = ("layers", "dim", "heads", "sequence_length", "num_segments", "net_dropout", "vocab_size", "lr",
                "lr_halving_every", "global_batch", "original_grad_accum", "seed", "precision", "train_sha256")
-TRAIN_COLS = ["iteration", "lr_decay_group", "lr_no_decay_group", "train_loss", "grad_norm", "tokens_per_sec",
-              "elapsed_sec"]
-EVAL_COLS = ["iteration", "test_ppl", "validation_ppl", "best_validation_ppl", "eval_sec"]
+TRAIN_COLS = ["iteration", "epoch", "lr_decay_group", "lr_no_decay_group", "train_loss", "grad_norm",
+              "tokens_per_sec", "elapsed_sec"]
+EVAL_COLS = ["iteration", "epoch", "test_ppl", "validation_ppl", "best_validation_ppl", "eval_sec"]
 
 
 def configure_optimizers(model, lr):
@@ -70,33 +69,14 @@ def chunks(tokens, seq_len, idx):
     return torch.from_numpy(np.stack([np.asarray(tokens[i * c:(i + 1) * c], dtype=np.int64) for i in idx]))
 
 
-def append_csv(path, cols, row):
-    new = not os.path.exists(path)
-    with open(path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        if new:
-            w.writeheader()
-        w.writerow(row)
-
-
-def truncate_csv(path, cols, start_it):
-    """Drop rows logged after the checkpoint we resume from."""
-    if os.path.exists(path):
-        with open(path, newline="") as f:
-            rows = [r for r in csv.DictReader(f) if int(r["iteration"]) < start_it]
-        with open(path, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-            w.writeheader()
-            w.writerows(rows)
-
-
 def atomic_save(obj, path):
     torch.save(obj, path + ".tmp")
     os.replace(path + ".tmp", path)
 
 
-def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
-    """Train on a 1-D token array; evaluate on eval_dir/{test,validation}.uint16.bin. prepare() runs on rank 0 first."""
+def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None, stop=None):
+    """Train on a token array for num_iterations, else c["epochs"], else tokens_per_param. Each epoch end is evaluated
+    and saved, then stop(epoch) may end training. prepare() runs on rank 0 first."""
     world, rank, local = (int(os.environ.get(k, d)) for k, d in (("WORLD_SIZE", 1), ("RANK", 0), ("LOCAL_RANK", 0)))
     device = torch.device("cuda", local) if DEVICE == "cuda" else torch.device("cpu")
     if DEVICE == "cuda":
@@ -119,6 +99,9 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
     loss_scale = c["original_grad_accum"] / accum  # gradient equals the authors' sum of batch-mean losses
 
     n_chunks = len(tokens) // (seq + 1)
+    if c.get("epochs"):
+        n_chunks -= n_chunks % c["global_batch"]
+    steps_per_epoch = n_chunks / c["global_batch"]  # whole with c["epochs"]
     order = TrainOrder(n_chunks, c["order_seed"])
     test, val = (eval_tokens(os.path.join(eval_dir, f"{s}.uint16.bin"), seq) for s in ("test", "validation"))
     torch.manual_seed(c["train_seed"])  # same initialization on every process
@@ -127,7 +110,8 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
     model.to(device)
     optim = configure_optimizers(model, c["lr"])
     tokens_per_step = c["global_batch"] * seq
-    num_iterations = c["num_iterations"] or math.ceil(c["tokens_per_param"] * n_params / tokens_per_step)
+    num_iterations = (c["num_iterations"] or (c["epochs"] * n_chunks // c["global_batch"] if c.get("epochs") else
+                      math.ceil(c["tokens_per_param"] * n_params / tokens_per_step)))
     cfg = {**{k: c.get(k) for k in RESUME_KEYS}, "seed": c["train_seed"], "train_sha256": sha,
            "num_iterations": num_iterations, "num_params": n_params, "world": world, "micro_batch": c["micro_batch"],
            "accum": accum, "loss_scale": loss_scale}
@@ -151,12 +135,12 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
             torch.set_rng_state(r["rng"]["torch_cpu"])
             if device.type == "cuda":
                 torch.cuda.set_rng_state(r["rng"]["torch_cuda"], device)
-        else:  # fresh run, or another process count: deterministic per-process dropout seed
+        else:  # deterministic per-process dropout seed
             torch.manual_seed(c["train_seed"] + 1 + rank + 1_000_003 * start)
             if start:
                 log("WARNING: RNG state not restored; dropout reseeded")
 
-    # ECPAttention.norm never gets a gradient, so DDP needs find_unused_parameters.
+    # ECPAttention.norm has no gradient.
     ddp = DDP(model, device_ids=[device.index] if device.type == "cuda" else None,
               find_unused_parameters=True) if world > 1 else model
     log(f"world={world} precision={c['precision']} params={n_params:,} batch={world}x{c['micro_batch']}x{accum} "
@@ -164,15 +148,17 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
         f"({num_iterations * c['global_batch'] / n_chunks:.2f} epochs)")
     if is_main:
         write_json(os.path.join(out_dir, "config.json"), cfg)
-    if is_main and exact:
+    if stop and start and (start / steps_per_epoch).is_integer() and stop(int(start / steps_per_epoch)):
+        num_iterations = start  # stopped here before the job ended
+    if is_main:
         for name, cols in (("train_log.csv", TRAIN_COLS), ("eval_log.csv", EVAL_COLS)):
             truncate_csv(os.path.join(out_dir, name), cols, start)
 
     loss_sum, loss_n = torch.zeros((), dtype=torch.float64, device=device), 0
     t_start = t_log = time.time()
-    it_log = start
+    it_log = done = start
     for it in range(start, num_iterations):
-        lrs = [g["lr"] for g in optim.param_groups]
+        lrs, epoch = [g["lr"] for g in optim.param_groups], (it + 1) / steps_per_epoch
         model.train()
         for k in range(accum):
             x = chunks(tokens, seq, order.micro_batch(it, k, rank, world, c["micro_batch"], c["global_batch"]))
@@ -192,14 +178,14 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
             tps = (it + 1 - it_log) * tokens_per_step / max(time.time() - t_log, 1e-9)
             if is_main:
                 append_csv(os.path.join(out_dir, "train_log.csv"), TRAIN_COLS, dict(
-                    iteration=it, lr_decay_group=lrs[0], lr_no_decay_group=lrs[1], train_loss=ls / ln,
+                    iteration=it, epoch=epoch, lr_decay_group=lrs[0], lr_no_decay_group=lrs[1], train_loss=ls / ln,
                     grad_norm=grad_norm, tokens_per_sec=round(tps, 1), elapsed_sec=round(time.time() - t_start, 1)))
             log(f"it {it} loss {ls / ln:.4f} grad_norm {grad_norm:.3f} lr {lrs[0]:.3e}/{lrs[1]:.3e} tok/s {tps:,.0f}")
             loss_sum.zero_()
             loss_n, t_log, it_log = 0, time.time(), it + 1
 
-        last_it = it == num_iterations - 1
-        if it % c["validate_every"] == 0 or last_it:
+        last_it, epoch_end = it == num_iterations - 1, bool(c.get("epochs")) and epoch.is_integer()
+        if it % c["validate_every"] == 0 or last_it or epoch_end:
             t0 = time.time()
             res = {s: eval_ppl(model, d, seq, device, c["eval_batch"], rank, world, amp)
                    for s, d in (("test", test), ("validation", val))}
@@ -211,12 +197,12 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
                                  "validation_ppl": res["validation"], **({"config": cfg} if exact else {})}, best_path)
             if is_main:
                 append_csv(os.path.join(out_dir, "eval_log.csv"), EVAL_COLS, dict(
-                    iteration=it, test_ppl=res["test"], validation_ppl=res["validation"], best_validation_ppl=best,
-                    eval_sec=round(time.time() - t0, 1)))
+                    iteration=it, epoch=epoch, test_ppl=res["test"], validation_ppl=res["validation"],
+                    best_validation_ppl=best, eval_sec=round(time.time() - t0, 1)))
             log(f"eval it {it}: test ppl {res['test']:.4f} val ppl {res['validation']:.4f} best val {best:.4f}")
             barrier()
 
-        if (it + 1) % c["save_every"] == 0 or last_it:
+        if (it + 1) % c["save_every"] == 0 or last_it or epoch_end:
             if exact:
                 rng = {"torch_cpu": torch.get_rng_state(),
                        **({"torch_cuda": torch.cuda.get_rng_state(device)} if device.type == "cuda" else {})}
@@ -227,5 +213,11 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None):
                              "best_validation_ppl": best, "running_lr": running_lr, **({"config": cfg} if exact else {})},
                             last_path)
             barrier()
+        done = it + 1
+        if stop and epoch_end and stop(int(epoch)):
+            log(f"early stop at epoch {int(epoch)}")
+            break
+    if is_main:
+        write_json(os.path.join(out_dir, "train_done.json"), dict(iteration=done, epoch=done / steps_per_epoch))
     if world > 1:
         dist.destroy_process_group()

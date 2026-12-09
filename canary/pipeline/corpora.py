@@ -1,14 +1,10 @@
-"""Stage corpora: T0 and null token streams.
-
-Background articles keep their order. Each canary work gets `repetition` copies at random article gaps;
-null has the same copies with the canary removed.
-"""
+"""Stage corpora: T0, null and background streams; each work is copied `repetition` times into random article gaps."""
 import itertools
 import random
 
 import numpy as np
 
-from ..data.wikitext import train_articles
+from ..data import dataset
 from ..utils import encode, out, read_jsonl, write_json
 from .canaries import candidate_tokens
 
@@ -47,8 +43,10 @@ def null_hits(texts, works):
 def run(c):
     works, held = read_jsonl(out(c, "works", "works_manifest.jsonl")), read_jsonl(out(c, "works", "heldout_works.jsonl"))
     excluded = {w["article_index"] for w in works + held}
-    bg_rows = [a for k, a in enumerate(train_articles()) if k not in excluded]
+    bg_rows = [a for k, a in enumerate(dataset(c).train_articles()) if k not in excluded]
     bg, docs, B = encode_background(c, bg_rows), [encode_work(c, w) for w in works], c["block"]
+    n_bg = int(sum(map(len, bg)))
+    np.save(out(c, "corpora", "background_stream.npy"), np.concatenate(bg))
 
     rng = random.Random(c["insertion_seed"])
     copies = sorted(((rng.randint(0, len(bg)), w["work_id"]) for w in works for _ in range(w["repetition"])),
@@ -72,6 +70,7 @@ def run(c):
         assert np.array_equal(t0[d:e], docs[wid][0][:docs[wid][3]])
         keep[s:e] = False
     assert np.array_equal(t0[keep], null), "T0 minus the canary tokens differs from null"
+    assert len(null) == n_bg + sum(len(docs[wid][1]) for wid, *_ in spans), "null minus the works is not background"
     assert not null_hits([r for a in bg_rows for r in a] + [w["null_text"] for w in works], works)
 
     # Per group: [copies, canary split across blocks, work within one block, in the dropped tail].
@@ -81,7 +80,7 @@ def run(c):
         flags = (1, s // B != (e - 1) // B, d // B == (e - 1) // B, e > len(t0) // B * B)
         cell[:] = [x + y for x, y in zip(cell, flags)]
     write_json(out(c, "corpora", "checks.json"), dict(
-        tokens=dict(background=int(sum(map(len, bg))), T0=len(t0), null=len(null), T0_blocks=len(t0) // B),
+        tokens=dict(background=n_bg, T0=len(t0), null=len(null), T0_blocks=len(t0) // B),
         copies_split_wholework_droppedtail=pos))
     write_json(out(c, "corpora", "copies.json"), spans)
     np.save(out(c, "corpora", "null_stream.npy"), null)

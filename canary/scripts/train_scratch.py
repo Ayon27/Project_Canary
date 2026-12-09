@@ -1,7 +1,4 @@
-"""Qwen2.5 (768-dim, 12 layers) from scratch on WikiText-103: torchrun -m canary.scripts.train_scratch
-
-Logs train_log.csv and eval_log.csv (validation perplexity) during training; metrics.csv and plots at the end.
-"""
+"""Qwen2.5 (768-dim, 12 layers) from scratch on WikiText-103: torchrun -m canary.scripts.train_scratch"""
 import argparse
 import csv
 import math
@@ -10,7 +7,8 @@ import os
 import torch
 
 from ..config import DATA_DIR, OUTPUT_ROOT
-from ..data.wikitext import load, prepare_lm_datasets
+from ..data import prepare_lm_datasets
+from ..data.wikitext import load, split_rows
 from ..models.qwen import csv_logger
 
 
@@ -81,7 +79,9 @@ def main():
         num_key_value_heads=4, max_position_embeddings=a.block_size, rope_theta=1000000.0, rms_norm_eps=1e-6,
         tie_word_embeddings=True, sliding_window=None, use_sliding_window=False))
     raw = load(a.data_dir)
-    data = prepare_lm_datasets(raw, tokenizer, a.block_size, a.num_proc)
+    eos = tokenizer.eos_token or "<|endoftext|>"
+    data = prepare_lm_datasets({s: split_rows(s, eos, raw) for s in ("train", "validation", "test")}, tokenizer,
+                               a.block_size, a.num_proc)
     args = TrainingArguments(
         output_dir=os.path.join(model_dir, "checkpoints"), eval_strategy="steps",
         eval_steps=a.eval_steps, save_steps=a.save_steps, save_total_limit=2,

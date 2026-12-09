@@ -1,4 +1,4 @@
-"""Experiment defaults. Every key can be overridden on the command line, e.g. --epochs 3."""
+"""Experiment defaults; every key is a command-line flag."""
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,19 +26,22 @@ os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_DATASETS_CACHE", DATA_DIR)
 
-MODELS = ("T0", "null")  # trained with and without canaries
+MODELS = ("T0", "null", "background")  # with canaries, without canaries, without the works
 
+# early_stop_*: patience in epochs (0 = off); all models stop with the leader.
 CANARY = dict(K=100, alpha=0.01, block=2048, works_per_group=50, n_heldout=450,
               groups=[(f, r) for f in ("rand_alnum", "rand_words", "carrier") for r in (1, 5, 10)],
               min_sentences=10, length_margin=64, min_leak_tokens=20,
               selection_seed=1000, group_seed=1001, insertion_seed=1002, train_seed=42,
               mink_ratios=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
-              mink_text="clean_flat", mink_max_tokens=0, mink_checkpoint="")
+              mink_text="clean_flat", mink_max_tokens=0, mink_checkpoint="",
+              early_stop_patience=0, early_stop_min_delta=0.001, early_stop_leader="T0", early_stop_wait=3600)
 
+# Global batch = batch_size x grad_accum on any GPU count; eval_steps is also the checkpoint interval.
 QWEN = dict(model="qwen", tokenizer="Qwen/Qwen2.5-0.5B", eos="<|endoftext|>", dtype="int32", exact_decode=True,
             arch=dict(hidden_size=896, intermediate_size=4864, num_hidden_layers=24, num_attention_heads=14,
                       num_key_value_heads=2),
-            epochs=10, batch_size=2, grad_accum=16)
+            epochs=5, batch_size=2, grad_accum=16, eval_steps=300)
 
 # ECP-24 (214,646,596 parameters). Global batch 16 = authors' batch 8 x 2 accumulation steps.
 ECP24 = dict(model="ecp", tokenizer="bert-base-cased", eos="[SEP]", dtype="uint16", exact_decode=False,
@@ -46,11 +49,17 @@ ECP24 = dict(model="ecp", tokenizer="bert-base-cased", eos="[SEP]", dtype="uint1
              precision="bf16", lr=2e-4, lr_halving_every=100_000, global_batch=16, original_grad_accum=2,
              micro_batch=4, order_seed=0, log_every=100, validate_every=5000, eval_batch=8)
 
+# ECP length: num_iterations, else epochs, else tokens_per_param.
+ECP_CANARY = {**CANARY, **ECP24, "num_iterations": None, "save_every": 5000, "exact_resume": False}
+
+# PG-19: epochs is the early-stopping cap.
 EXPERIMENTS = {
     "qwen_wikitext": {**CANARY, **QWEN, "dataset": "wikitext"},
-    "ecp_wikitext": {**CANARY, **ECP24, "dataset": "wikitext", "num_iterations": 200_000, "save_every": 5000,
-                     "exact_resume": False},
-    # num_iterations None: 20 tokens per parameter. exact_resume: save RNG states, check config on resume.
-    "ecp_pg19": {**ECP24, "dataset": "pg19", "data_dir": f"{DATA_DIR}/pg19/tokens", "train_seed": 0,
-                 "num_iterations": None, "tokens_per_param": 20.0, "save_every": 2000, "exact_resume": True},
+    "ecp_wikitext": {**ECP_CANARY, "dataset": "wikitext", "epochs": 15},
+    "qwen_pg19": {**CANARY, **QWEN, "dataset": "pg19", "epochs": 10, "eval_steps": 5000, "early_stop_patience": 1},
+    "ecp_pg19": {**ECP_CANARY, "dataset": "pg19", "epochs": 30, "early_stop_patience": 1},
+    # Plain ECP pretraining (no canaries); exact_resume restores RNG state and checks the config.
+    "ecp_pg19_pretrain": {**ECP24, "dataset": "pg19", "data_dir": f"{DATA_DIR}/pg19/tokens", "train_seed": 0,
+                          "num_iterations": None, "tokens_per_param": 20.0, "save_every": 2000,
+                          "exact_resume": True},
 }

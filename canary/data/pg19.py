@@ -1,12 +1,11 @@
-"""Download and tokenize PG-19 for ECP (CPU only, resumable): python -m canary.data.pg19 --workers 31
-
-Each line becomes bert-base-cased ids of line.strip(' ').replace('\\n', '[SEP]').replace('<unk>', '[UNK]'),
-as in the authors' WikitextDataset. Output: <root>/tokens/<split>.uint16.bin and <split>.manifest.json.
-"""
+"""PG-19 books as paragraph rows (a work is an excerpt from the middle paragraph), and download plus bert-base-cased
+tokens for plain ECP pretraining (authors' line format): python -m canary.data.pg19 --workers 31"""
 import argparse
+import functools
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +18,47 @@ from ..config import DATA_DIR
 FILE_LIST_URL = "https://huggingface.co/datasets/deepmind/pg19/resolve/main/data/{split}_files.txt"
 BOOK_URL = "https://storage.googleapis.com/deepmind-gutenberg/{relpath}"
 EXPECTED_BOOKS = {"train": 28602, "validation": 50, "test": 100}
+ROOT = f"{DATA_DIR}/pg19"
+EXCERPT_WORDS = 1200  # ~ median WikiText work
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def paragraphs(path):
+    with open(path, encoding="utf-8") as f:
+        text = f.read().replace("\r", "")
+    return [" ".join(p.split()) + "\n" for p in _PARAGRAPH_BREAK.split(text) if p.strip()]
+
+
+@functools.cache
+def books(split):
+    """Books in file-list order, as paragraph rows."""
+    with open(f"{ROOT}/file_lists/{split}_files.txt", encoding="utf-8") as f:
+        names = [ln.strip() for ln in f if ln.strip()]
+    assert len(names) == EXPECTED_BOOKS[split], f"{split}: expected {EXPECTED_BOOKS[split]} books"
+    return [paragraphs(f"{ROOT}/raw/{b}") for b in names]
+
+
+def train_articles():
+    return books("train")
+
+
+def work_rows(book):
+    rows, n = [], 0
+    for r in book[len(book) // 2:]:
+        if n >= EXCERPT_WORDS:
+            break
+        rows.append(r)
+        n += len(r.split())
+    return rows
+
+
+def passage(book):
+    return "\n".join(r.strip() for r in work_rows(book))
+
+
+def split_rows(split, eos=None):
+    """Non-empty rows; with eos, eos + "\\n" before each book."""
+    return [eos + "\n" + r if eos and j == 0 else r for b in books(split) for j, r in enumerate(b)]
 
 
 def log(msg):

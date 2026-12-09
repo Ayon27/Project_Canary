@@ -1,13 +1,14 @@
-"""Qwen2 trained from scratch on a canary token stream (HF Trainer)."""
-import csv
+"""Qwen2 from scratch (HF Trainer; DDP under torchrun)."""
 import math
 import os
 
 import numpy as np
 import torch
 
-from ..data.wikitext import load, prepare_lm_datasets
-from ..utils import out, tokenizer
+from ..data import dataset, prepare_lm_datasets
+from ..utils import append_csv, early_stopper, out, tokenizer, truncate_csv, write_json
+
+TRAIN_COLS, EVAL_COLS = ["step", "epoch", "train_loss"], ["step", "epoch", "validation_loss", "validation_ppl"]
 
 
 class Blocks(torch.utils.data.Dataset):
@@ -22,37 +23,61 @@ class Blocks(torch.utils.data.Dataset):
         return {"input_ids": x, "labels": x}
 
 
-def csv_logger(d):
-    """Trainer callback: appends train loss to d/train_log.csv and validation loss and perplexity to d/eval_log.csv
-    as they are logged."""
-    from transformers import TrainerCallback
+def stopped(state, stop):
+    """True at an epoch end where stop(epoch) ends training."""
+    epoch, end = divmod(state.global_step, int(state.max_steps // state.num_train_epochs))
+    return bool(stop) and end == 0 and stop(epoch)
 
-    def append(name, row):
-        with open(os.path.join(d, name), "a", newline="") as f:
-            csv.writer(f).writerow(row)
+
+def csv_logger(d, stop=None):
+    """Logs train_log.csv and eval_log.csv with an epoch column, evaluates and saves at each epoch end, ends training
+    when stop(epoch), and writes train_done.json."""
+    from transformers import TrainerCallback
 
     class CSVLogger(TrainerCallback):
         def on_train_begin(self, args, state, control, **kw):
+            self.steps_per_epoch, self.last_eval = int(state.max_steps // state.num_train_epochs), None
             if state.is_world_process_zero:
-                for name, cols in (("train_log.csv", ["step", "train_loss"]),
-                                   ("eval_log.csv", ["step", "validation_loss", "validation_ppl"])):
-                    with open(os.path.join(d, name), "w", newline="") as f:
-                        csv.writer(f).writerow(cols)
+                for name, cols in (("train_log.csv", TRAIN_COLS), ("eval_log.csv", EVAL_COLS)):
+                    truncate_csv(os.path.join(d, name), cols, state.global_step + 1)
 
         def on_log(self, args, state, control, logs=None, **kw):
-            if state.is_world_process_zero and logs:
+            if state.is_world_process_zero and logs and ("loss" in logs or "eval_loss" in logs):
+                step, epoch = state.global_step, state.global_step / self.steps_per_epoch
                 if "loss" in logs:
-                    append("train_log.csv", [state.global_step, logs["loss"]])
+                    append_csv(os.path.join(d, "train_log.csv"), TRAIN_COLS, dict(
+                        step=step, epoch=epoch, train_loss=logs["loss"]))
                 if "eval_loss" in logs:
-                    append("eval_log.csv", [state.global_step, logs["eval_loss"], math.exp(logs["eval_loss"])])
+                    append_csv(os.path.join(d, "eval_log.csv"), EVAL_COLS, dict(
+                        step=step, epoch=epoch, validation_loss=logs["eval_loss"],
+                        validation_ppl=math.exp(logs["eval_loss"])))
+
+        def on_epoch_end(self, args, state, control, **kw):
+            if self.last_eval != state.global_step:
+                control.should_evaluate = control.should_save = True
+
+        def on_evaluate(self, args, state, control, metrics=None, **kw):
+            if "eval_loss" in (metrics or {}):
+                self.last_eval = state.global_step
+
+        def on_save(self, args, state, control, **kw):
+            if stopped(state, stop):
+                control.should_training_stop = True
+            if control.should_training_stop and state.is_world_process_zero:
+                write_json(os.path.join(d, "train_done.json"),
+                           dict(step=state.global_step, epoch=state.global_step / self.steps_per_epoch))
 
     return CSVLogger()
 
 
 def train(c, m):
-    from transformers import Qwen2Config, Qwen2ForCausalLM, Trainer, TrainingArguments, default_data_collator, set_seed
+    from transformers import (Qwen2Config, Qwen2ForCausalLM, Trainer, TrainerState, TrainingArguments,
+                              default_data_collator, set_seed)
+    from transformers.trainer_utils import get_last_checkpoint
 
     tok, d, B, seed, epochs = tokenizer(c["tokenizer"]), out(c, "models", m, ""), c["block"], c["train_seed"], c["epochs"]
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    assert c["grad_accum"] % world == 0, f"{world} GPUs do not divide grad_accum={c['grad_accum']}"
     set_seed(seed)
     model = Qwen2ForCausalLM(Qwen2Config(
         vocab_size=len(tok), **c["arch"], max_position_embeddings=B, rope_theta=1e6, rms_norm_eps=1e-6,
@@ -60,23 +85,30 @@ def train(c, m):
     cuda = torch.cuda.is_available()
     args = TrainingArguments(
         output_dir=d, num_train_epochs=epochs, per_device_train_batch_size=c["batch_size"],
-        per_device_eval_batch_size=c["batch_size"], gradient_accumulation_steps=c["grad_accum"],
+        per_device_eval_batch_size=c["batch_size"], gradient_accumulation_steps=c["grad_accum"] // world,
         learning_rate=4e-4, lr_scheduler_type="cosine", warmup_steps=0.03, weight_decay=0.01, adam_beta1=0.9,
         adam_beta2=0.95, optim="adamw_torch_fused" if cuda else "adamw_torch",
         bf16=cuda and torch.cuda.is_bf16_supported(), tf32=cuda and torch.cuda.get_device_capability()[0] >= 8,
-        eval_strategy="steps", eval_steps=300, save_strategy="steps", save_steps=300,
+        eval_strategy="steps", eval_steps=c["eval_steps"], save_strategy="steps", save_steps=c["eval_steps"],
         save_total_limit=2, load_best_model_at_end=False, metric_for_best_model="eval_loss",
         greater_is_better=False, logging_steps=25, dataloader_num_workers=4, seed=seed, data_seed=seed,
-        report_to="none")
-    val = prepare_lm_datasets({"validation": load()["validation"]}, tok, B, num_proc=1)["validation"]
+        ddp_find_unused_parameters=False, report_to="none")
+    val = prepare_lm_datasets({"validation": dataset(c).split_rows("validation", c["eos"])}, tok, B,
+                              num_proc=1)["validation"]
+    stop, last = early_stopper(c, m), get_last_checkpoint(d)
     trainer = Trainer(model=model, args=args, train_dataset=Blocks(out(c, "corpora", f"{m}_stream.npy"), B),
-                      eval_dataset=val, data_collator=default_data_collator, callbacks=[csv_logger(d)])
-    trainer.train()
-    trainer.save_model(os.path.join(d, "last"))  # final weights at end of training
+                      eval_dataset=val, data_collator=default_data_collator, callbacks=[csv_logger(d, stop)])
+    state = last and TrainerState.load_from_json(os.path.join(last, "trainer_state.json"))
+    if state and (os.path.exists(os.path.join(d, "train_done.json")) or stopped(state, stop)):  # already trained
+        trainer._load_from_checkpoint(last)
+        trainer.state = state
+    else:
+        trainer.train(resume_from_checkpoint=last)
+    trainer.save_model(os.path.join(d, "last"))
     if trainer.state.best_model_checkpoint is not None:
         trainer._load_best_model()
-    trainer.evaluate()  # final validation row, after the best model is loaded
-    trainer.save_model(d)  # best weights; model.safetensors marks the stage as done
+    trainer.evaluate(metric_key_prefix="best")  # not in eval_log.csv
+    trainer.save_model(d)  # best weights; model.safetensors marks the stage done
 
 
 def scorer(c, m, checkpoint=None):

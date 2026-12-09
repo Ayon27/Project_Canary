@@ -1,11 +1,8 @@
-"""Run experiment stages from the repository root. Every config key is a flag (see -h after the experiment name).
+"""Run experiment stages; every config key is a flag. Outputs go to $OUTPUT_DIR/<name>; done stages are skipped
+unless --force. Use torchrun for the train stage only.
 
-    python -m canary qwen_wikitext --epochs 10
-    python -m canary ecp_wikitext train --models T0 --num_iterations 200000 --name ecp_test
-    torchrun --standalone --nproc_per_node=4 -m canary ecp_pg19 train --name ecp24_pg19
-
-Outputs go to output/<name> (default: the experiment name). A stage is skipped when its output exists, unless --force.
-Each run appends its full config to output/<name>/run_config.jsonl.
+    python -m canary qwen_wikitext --name qwen_wikitext_5ep
+    torchrun --standalone --nproc_per_node=2 -m canary ecp_pg19 train --models T0 --name ecp_pg19_es
 """
 import argparse
 import ast
@@ -18,36 +15,36 @@ import time
 import numpy as np
 
 from .config import EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
-from .data import wikitext
+from .data import prepare_ecp_eval
 from .models import ecp, qwen
 from .pipeline import corpora, judge, mink_plus_plus, report, works
-from .utils import out, plot_run, read_json
+from .utils import early_stopper, out, plot_run, read_json
 
 
 def train(c, m=None):
     if c["model"] == "qwen":
         return qwen.train(c, m)
-    if c["dataset"] == "pg19":
+    if "K" not in c:  # plain pretraining
         d = c["data_dir"]
         return ecp.train(c, np.memmap(f"{d}/train.uint16.bin", np.uint16, mode="r"), d, c["out"],
                          sha=read_json(f"{d}/train.manifest.json")["sha256"])
     ecp.train(c, np.load(out(c, "corpora", f"{m}_stream.npy"), mmap_mode="r"), out(c, "eval_data"),
-              out(c, "models", m), prepare=lambda: wikitext.prepare_ecp_eval(c))
+              out(c, "models", m), prepare=lambda: prepare_ecp_eval(c), stop=early_stopper(c, m))
 
 
 def stages(c):
-    """name: (function, per model, done marker or None to always run). ECP training resumes from last.pt."""
-    if c["dataset"] == "pg19":
+    """name: (function, per model, done marker or None to always run)."""
+    if "K" not in c:
         return {"train": (train, False, None),
                 "eval": (ecp.evaluate, False, lambda m: out(c, "best.pt.eval_fp32.json")),
                 "plot": (plot_run, False, None)}
-    qwen_done = lambda m: out(c, "models", m, "model.safetensors")
+    train_done = lambda m: out(c, "models", m, "model.safetensors" if c["model"] == "qwen" else "train_done.json")
     report_done = lambda m: (out(c, "report", "mink_plus_plus_summary.csv")
                              if all(os.path.exists(out(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in MODELS)
                              else out(c, "report", "detection_counts.csv"))
     return {"works": (works.run, False, lambda m: out(c, "works", "works_manifest.jsonl")),
             "corpora": (corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
-            "train": (train, True, qwen_done if c["model"] == "qwen" else None),
+            "train": (train, True, train_done),
             "judge": (judge.run, True, lambda m: out(c, "judge", f"{m}.csv")),
             "mink_plus_plus": (mink_plus_plus.run, True, lambda m: out(c, "mink_plus_plus", f"{m}_metrics.csv")),
             "report": (report.run, False, report_done),

@@ -1,19 +1,5 @@
-r"""mink_plus_plus: passive MIA (Min-K%++, Min-K%, Loss, Zlib), fp32.
-
-Scoring and ROC evaluation are adapted from the official Min-K%++ repository
-(MIT License, Copyright (c) 2024 Jingyang Zhang):
-    https://github.com/zjysteven/mink-plus-plus
-
-Citation:
-    @inproceedings{
-      zhang2025mink,
-      title={Min-K\%++: Improved Baseline for Pre-Training Data Detection from Large Language Models},
-      author={Jingyang Zhang and Jingwei Sun and Eric Yeats and Yang Ouyang and Martin Kuo and Jianyi Zhang and Hao Frank Yang and Hai Li},
-      booktitle={The Thirteenth International Conference on Learning Representations},
-      year={2025},
-      url={https://openreview.net/forum?id=ZGkfoufDaU}
-    }
-"""
+"""Stage mink_plus_plus: passive MIA (loss, zlib, Min-K%, Min-K%++), fp32. Scoring and metrics adapted from
+https://github.com/zjysteven/mink-plus-plus (MIT License, Copyright (c) 2024 Jingyang Zhang; Zhang et al., ICLR 2025)."""
 import csv
 import os
 import zlib
@@ -29,7 +15,8 @@ from ..utils import encode, out, read_jsonl, tokenizer
 from .canaries import split_sentences
 
 SCORE_META_COLS = ["model", "split", "label", "work_id", "article_index", "format", "repetition", "n_tokens"]
-METRIC_COLS = ["model", "scope", "method", "auroc", "tpr01", "tpr05", "fpr95", "n_pos", "n_neg"]
+METRIC_COLS = ["model", "scope", "method", "auroc", "tpr01", "tpr05", "fpr95", "fpr01", "tpr_j", "fpr_j", "n_pos",
+               "n_neg"]
 TEXT_MODES = ("clean_flat", "original", "trained")
 
 
@@ -84,7 +71,7 @@ def aggregate_scores(token_log_probs, mink_plus, text, ratios):
 
 @torch.no_grad()
 def score_document(ids, start, text, ratios, feats, head, pad, width, device, token_chunk=256):
-    """Single forward pass on `ids`; projects hidden states in `token_chunk` slices to bound fp32 VRAM."""
+    """One forward pass; the head runs in token_chunk slices to bound fp32 memory."""
     T = len(ids)
     pred_start = max(1, start)
     assert T > pred_start, f"document too short to score: len={T}, pred_start={pred_start}"
@@ -106,20 +93,33 @@ def score_document(ids, start, text, ratios, feats, head, pad, width, device, to
     return len(targets), aggregate_scores(token_log_probs, mink_plus, text, ratios)
 
 
+def youden(scores, labels, seed=0):
+    """Cross-fitted TPR and FPR at the max TPR - FPR threshold (fit on one stratified half, applied to the other)."""
+    y = np.asarray(labels)
+    rng, fold = np.random.default_rng(seed), np.zeros(len(y), int)
+    for v in (0, 1):
+        fold[y == v] = rng.permutation((y == v).sum()) % 2
+    hit = np.zeros(len(y), bool)
+    for k in (0, 1):
+        fpr, tpr, thr = roc_curve(y[fold != k], scores[fold != k])
+        hit[fold == k] = scores[fold == k] >= thr[np.argmax(tpr - fpr)]
+    return float(hit[y == 1].mean()), float(hit[y == 0].mean())
+
+
 def get_metrics(scores, labels, alpha=0.01):
-    """AUROC, TPR@FPR<=alpha, TPR@FPR<=5%, and FPR@TPR>=95% (adapted from run.py)."""
+    """AUROC, TPR@FPR<=alpha, TPR@FPR<=5%, FPR@TPR>=95%, FPR at the alpha point, Youden TPR and FPR."""
     arr = np.asarray(scores, dtype=np.float64)
     assert np.all(np.isfinite(arr)), "non-finite MIA score encountered"
     fpr_list, tpr_list, _ = roc_curve(labels, arr)
     auroc = float(auc(fpr_list, tpr_list))
     fpr95 = float(fpr_list[np.where(tpr_list >= 0.95)[0][0]])
     tpr05 = float(tpr_list[np.where(fpr_list <= 0.05)[0][-1]])
-    tpr01 = float(tpr_list[np.where(fpr_list <= alpha)[0][-1]])
-    return auroc, tpr01, tpr05, fpr95
+    i01 = np.where(fpr_list <= alpha)[0][-1]
+    return (auroc, float(tpr_list[i01]), tpr05, fpr95, float(fpr_list[i01])) + youden(arr, labels)
 
 
 def summarize(records, model_name, ratios, groups, alpha):
-    """Evaluate overall, per-repetition, and per-(format, repetition) metrics vs. all held-out works."""
+    """Metrics overall, per repetition and per (format, repetition), vs. all held-out works."""
     members = [r for r in records if r["label"] == 1]
     heldout = [r for r in records if r["label"] == 0]
     reps = sorted({r["repetition"] for r in members})
@@ -133,9 +133,8 @@ def summarize(records, model_name, ratios, groups, alpha):
         subset = pos + heldout
         labels = [1] * len(pos) + [0] * len(heldout)
         for method in method_names(ratios):
-            auroc, tpr01, tpr05, fpr95 = get_metrics([x["scores"][method] for x in subset], labels, alpha)
-            rows.append([model_name, scope, method, f"{auroc:.6f}", f"{tpr01:.6f}", f"{tpr05:.6f}",
-                         f"{fpr95:.6f}", len(pos), len(heldout)])
+            metrics = get_metrics([x["scores"][method] for x in subset], labels, alpha)
+            rows.append([model_name, scope, method, *(f"{v:.6f}" for v in metrics), len(pos), len(heldout)])
     return rows
 
 
