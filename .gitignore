@@ -7,6 +7,7 @@ output/
 docs/
 tests/
 slurm/
+jobs/
 logs/
 figs/
 
