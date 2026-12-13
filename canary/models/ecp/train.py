@@ -184,12 +184,14 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None, stop=None):
             loss_sum.zero_()
             loss_n, t_log, it_log = 0, time.time(), it + 1
 
-        last_it, epoch_end = it == num_iterations - 1, bool(c.get("epochs")) and epoch.is_integer()
+        by_epochs = bool(c.get("epochs"))
+        last_it, epoch_end = it == num_iterations - 1, by_epochs and epoch.is_integer()
         if it % c["validate_every"] == 0 or last_it or epoch_end:
             t0 = time.time()
             res = {s: eval_ppl(model, d, seq, device, c["eval_batch"], rank, world, amp)
                    for s, d in (("test", test), ("validation", val))}
-            improved = res["validation"] < best
+            # Pick best.pt only at whole-epoch evals when epochs drive the run; otherwise every eval (last_it too).
+            improved = (epoch_end or last_it or not by_epochs) and res["validation"] < best
             if improved:
                 best = res["validation"]
                 if is_main:

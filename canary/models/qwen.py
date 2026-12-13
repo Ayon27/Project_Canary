@@ -59,6 +59,9 @@ def csv_logger(d, stop=None):
         def on_evaluate(self, args, state, control, metrics=None, **kw):
             if "eval_loss" in (metrics or {}):
                 self.last_eval = state.global_step
+                # HF picks the best checkpoint from this dict; hide mid-epoch evals so best is a whole epoch.
+                if state.global_step % self.steps_per_epoch:
+                    metrics["eval_loss"] = float("inf")
 
         def on_save(self, args, state, control, **kw):
             if stopped(state, stop):
@@ -90,7 +93,7 @@ def train(c, m):
         adam_beta2=0.95, optim="adamw_torch_fused" if cuda else "adamw_torch",
         bf16=cuda and torch.cuda.is_bf16_supported(), tf32=cuda and torch.cuda.get_device_capability()[0] >= 8,
         eval_strategy="steps", eval_steps=c["eval_steps"], save_strategy="steps", save_steps=c["eval_steps"],
-        save_total_limit=2, load_best_model_at_end=False, metric_for_best_model="eval_loss",
+        save_total_limit=2, load_best_model_at_end=True, metric_for_best_model="eval_loss",
         greater_is_better=False, logging_steps=25, dataloader_num_workers=4, seed=seed, data_seed=seed,
         ddp_find_unused_parameters=False, report_to="none")
     val = prepare_lm_datasets({"validation": dataset(c).split_rows("validation", c["eos"])}, tok, B,
@@ -100,14 +103,11 @@ def train(c, m):
                       eval_dataset=val, data_collator=default_data_collator, callbacks=[csv_logger(d, stop)])
     state = last and TrainerState.load_from_json(os.path.join(last, "trainer_state.json"))
     if state and (os.path.exists(os.path.join(d, "train_done.json")) or stopped(state, stop)):  # already trained
-        trainer._load_from_checkpoint(last)
         trainer.state = state
+        trainer._load_from_checkpoint(state.best_model_checkpoint or last)  # best whole-epoch checkpoint
     else:
-        trainer.train(resume_from_checkpoint=last)
-    trainer.save_model(os.path.join(d, "last"))
-    if trainer.state.best_model_checkpoint is not None:
-        trainer._load_best_model()
-    trainer.evaluate(metric_key_prefix="best")  # not in eval_log.csv
+        trainer.train(resume_from_checkpoint=last)  # load_best_model_at_end loads the best whole epoch
+        trainer.save_model(os.path.join(d, "last"))
     trainer.save_model(d)  # best weights; model.safetensors marks the stage done
 
 
