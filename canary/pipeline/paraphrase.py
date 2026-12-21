@@ -156,3 +156,23 @@ def run(c, m):
     write_jsonl(out(c, "paraphrase", f"{m}.jsonl"),  # written last: marks the stage as done
                 [dict(work_id=w["work_id"], copy=k, format=w["format"], repetition=w["repetition"], text=text)
                  for (w, k), text in zip(copies, texts)])
+
+
+def run_heldout(c, m):
+    """Paraphrase heldout_works.jsonl with DIPPER (new seed) for deconfounded paraphrase utility evaluation."""
+    if not ADVERSARIES.get(m):
+        return
+    world, rank = int(os.environ.get("WORLD_SIZE", 1)), int(os.environ.get("RANK", 0))
+    if world > 1 and not dist.is_initialized():
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+        dist.init_process_group("gloo", timeout=datetime.timedelta(hours=6))
+    heldout = read_jsonl(out(c, "works", "heldout_works.jsonl"))[:c["paraphrase_works"] or None]
+    lex, order = ADVERSARIES[m]
+    src = [windows(h["original"]) for h in heldout]
+    para = dipper(c, lex, order, src, c["paraphrase_seed"] + 1)
+    if rank:
+        return
+    path = out(c, "paraphrase", f"{m}_heldout_eval.jsonl")
+    write_jsonl(path + ".tmp", [dict(article_index=h["article_index"], text=" ".join(p))
+                                for h, p in zip(heldout, para)])
+    os.replace(path + ".tmp", path)

@@ -20,7 +20,8 @@ COMPARE_COLS = ["scope", "test", "model", "method", "negatives", "auroc", "tpr_a
 CONTROLS = ("null", "background")
 ADV_COLS = ["model", "scope", "n", "tpr", "tpr_lo", "tpr_hi", "mink++_0.2_tpr01", "utility_original",
             "utility_original_lo", "utility_original_hi", "utility_paraphrase", "utility_paraphrase_lo",
-            "utility_paraphrase_hi", "verbatim", "fuzzy", "unigram_f1", "kendall_tau", "semantic",
+            "utility_paraphrase_hi", "utility_paraphrase_deconf", "utility_paraphrase_deconf_lo",
+            "utility_paraphrase_deconf_hi", "verbatim", "fuzzy", "unigram_f1", "kendall_tau", "semantic",
             "paraphrase_gpu_hours"]
 
 
@@ -48,6 +49,26 @@ def utility(loss, adv, text, ids, boot=1000):
     return u(slice(None)), *np.percentile(bs, [2.5, 97.5])
 
 
+def utility_deconf(loss, held_para, held_orig, adv, ids, boot=1000):
+    """Deconfounded paraphrase utility: (L_adv(heldout para) - L_adv(member para)) /
+    (L_null(heldout orig) - L_null(member orig)), removing DIPPER punctuation/style shift."""
+    hp = held_para.get(adv)
+    ho = held_orig.get("null")
+    if not hp or not ho or (adv, adv, ids[0]) not in loss:
+        return "", "", ""
+    hids = sorted(set(hp) & set(ho))
+    if not hids:
+        return "", "", ""
+    lm_adv = np.array([loss[(adv, adv, w)] for w in ids])
+    lm_null = np.array([loss[("null", "original", w)] for w in ids])
+    lh_adv = np.array([hp[a] for a in hids])
+    lh_null = np.array([ho[a] for a in hids])
+    u = lambda jm, jh: (lh_adv[jh].mean() - lm_adv[jm].mean()) / (lh_null[jh].mean() - lm_null[jm].mean())
+    rng = np.random.default_rng(0)
+    bs = [u(rng.integers(0, len(ids), len(ids)), rng.integers(0, len(hids), len(hids))) for _ in range(boot)]
+    return u(slice(None), slice(None)), *np.percentile(bs, [2.5, 97.5])
+
+
 def adversary_report(c, rows):
     """adversary.csv: per trained model and scope, canary TPR (Wilson interval), Min-K%++ TPR at 1% FPR, utility
     retained on the original works and on fresh paraphrases, paraphrase survival and similarity, paraphrasing cost.
@@ -58,6 +79,16 @@ def adversary_report(c, rows):
             for r in read_csv(ev(c, "mink_plus_plus", f"{m}_metrics.csv")) if r["method"] == "mink++_0.2"}
     loss = {(r["model"], r["text"], int(r["work_id"])): float(r["loss"]) for m in c["model_set"]
             for r in read_csv(ev(c, "mink_plus_plus", f"{m}_utility.csv"))}
+    held_orig = {}
+    null_scores = ev(c, "mink_plus_plus", "null_scores.csv")
+    if os.path.exists(null_scores):
+        held_orig["null"] = {int(r["article_index"]): -float(r["loss"])
+                             for r in read_csv(null_scores) if r["split"] == "heldout"}
+    held_para = {}
+    for m in trained(c):
+        hp_path = ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv")
+        if os.path.exists(hp_path):
+            held_para[m] = {int(r["article_index"]): float(r["loss"]) for r in read_csv(hp_path)}
     surv = {m: read_csv(out(c, "paraphrase", f"{m}_survival.csv")) for m in trained(c) if m in ADVERSARIES}
     res, kept = [], []
     for scope, keep in scopes(c):
@@ -70,6 +101,7 @@ def adversary_report(c, rows):
             fmt = lambda xs: [x if x == "" else f"{x:.4f}" for x in xs]
             res.append([m, scope, len(ids), f"{k / len(ids):.4f}", *fmt(wilson(k, len(ids))), mink.get((m, scope), ""),
                         *fmt(utility(loss, m, "original", ids)), *fmt(utility(loss, m, m, ids)),
+                        *fmt(utility_deconf(loss, held_para, held_orig, m, ids)),
                         *(mean(x) for x in ("verbatim", "fuzzy", "unigram_f1", "kendall_tau", "semantic")), cost])
     for m, s in surv.items():
         for col in ("verbatim", "fuzzy"):

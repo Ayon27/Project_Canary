@@ -80,3 +80,9 @@ EXPERIMENTS = {
                           "num_iterations": None, "tokens_per_param": 20.0, "save_every": 2000,
                           "exact_resume": True},
 }
+# Adversary 1 on PG-19, reusing the *_pg19_es baselines (no retraining), all models evaluated at one epoch: Qwen's
+# T0, null and background are best at epoch 9; ECP's at epoch 8 (T0's best.pt is from iteration 655,000 = epoch 7.97).
+EXPERIMENTS["qwen_pg19_adv"] = {**EXPERIMENTS["qwen_pg19"], "checkpoint": "epoch_9",
+                                "model_set": MODELS + ("adv_light", "adv_medium", "adv_strong")}
+EXPERIMENTS["ecp_pg19_adv"] = {**EXPERIMENTS["ecp_pg19"], "checkpoint": "epoch_8",
+                               "model_set": MODELS + ("adv_light", "adv_medium", "adv_strong")}

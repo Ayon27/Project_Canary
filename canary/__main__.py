@@ -45,13 +45,18 @@ def stages(c):
                              if all(os.path.exists(ev(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in c["model_set"])
                              else ev(c, "report", "detection_counts.csv"))
     adv = lambda path: lambda m: out(c, *path(m)) if m in ADVERSARIES else c["out"]  # other models: nothing to do
+    dipper_adv = lambda path: lambda m: path(m) if ADVERSARIES.get(m) else c["out"]
     return {"works": (works.run, False, lambda m: out(c, "works", "works_manifest.jsonl")),
             "corpora": (corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
             "paraphrase": (paraphrase.run, True, adv(lambda m: ("paraphrase", f"{m}.jsonl"))),
+            "paraphrase_heldout": (paraphrase.run_heldout, True,
+                                   dipper_adv(lambda m: out(c, "paraphrase", f"{m}_heldout_eval.jsonl"))),
             "adversary": (corpora.adversary, True, adv(lambda m: ("corpora", f"{m}_stream.npy"))),
             "train": (train, True, train_done),
             "judge": (judge.run, True, lambda m: ev(c, "judge", f"{m}.csv")),
             "mink_plus_plus": (mink_plus_plus.run, True, lambda m: ev(c, "mink_plus_plus", f"{m}_metrics.csv")),
+            "heldout_utility": (mink_plus_plus.heldout_utility, True,
+                                dipper_adv(lambda m: ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv"))),
             "report": (report.run, False, report_done),
             "plot": (plot_run, False, None)}
 

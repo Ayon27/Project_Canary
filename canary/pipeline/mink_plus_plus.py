@@ -139,6 +139,37 @@ def summarize(records, model_name, ratios, groups, alpha):
     return rows
 
 
+def _score_heldout_paraphrase(c, m, scorer_kw, prefix_ids):
+    """Score heldout_works paraphrases (paraphrase/<m>_heldout_eval.jsonl) for deconfounded paraphrase utility."""
+    if not ADVERSARIES.get(m):
+        return
+    path = out(c, "paraphrase", f"{m}_heldout_eval.jsonl")
+    if not os.path.exists(path):
+        return
+    rows = []
+    for p in tqdm(read_jsonl(path), desc=f"heldout_utility {m}"):
+        ids = (prefix_ids + encode(c, p["text"] + "\n"))[:c["block"]]
+        loss = -score_document(ids, len(prefix_ids), p["text"], (), **scorer_kw)[1]["loss"]
+        rows.append([m, m, p["article_index"], loss])
+    dst = ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv")
+    with open(dst + ".tmp", "w", newline="") as f:
+        csv.writer(f).writerows([["model", "text", "article_index", "loss"]] + rows)
+    os.replace(dst + ".tmp", dst)
+
+
+def heldout_utility(c, m):
+    """Standalone stage: score paraphrase/<m>_heldout_eval.jsonl without rerunning full mink_plus_plus."""
+    if not ADVERSARIES.get(m):
+        return
+    path = out(c, "paraphrase", f"{m}_heldout_eval.jsonl")
+    assert os.path.exists(path), f"missing {path}; run paraphrase_heldout first"
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    ckpt = c["checkpoint"] or None
+    s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m, checkpoint=ckpt)
+    scorer_kw = {k: s[k] for k in ("feats", "head", "pad", "width", "device")}
+    _score_heldout_paraphrase(c, m, scorer_kw, encode(c, c["eos"] + "\n"))
+
+
 def run(c, m):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     mode, ratios, max_tok = c["mink_text"], tuple(c["mink_ratios"]), int(c["mink_max_tokens"] or 0)
@@ -198,6 +229,7 @@ def run(c, m):
             util.append([m, adv, p["work_id"], loss])
     with open(ev(c, "mink_plus_plus", f"{m}_utility.csv"), "w", newline="") as f:
         csv.writer(f).writerows([["model", "text", "work_id", "loss"]] + util)
+    _score_heldout_paraphrase(c, m, scorer_kw, prefix_ids)
 
     metric_rows = summarize(records, m, ratios, c["groups"], c["alpha"])
     metrics_file = ev(c, "mink_plus_plus", f"{m}_metrics.csv")
