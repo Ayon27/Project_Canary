@@ -210,6 +210,9 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None, stop=None):
                        **({"torch_cuda": torch.cuda.get_rng_state(device)} if device.type == "cuda" else {})}
                 atomic_save({"iteration": it + 1, "world": world, "rng": rng}, rng_path)
                 barrier()
+            if is_main and epoch_end:  # weights of every epoch
+                atomic_save({"model": model.state_dict(), "iteration": it + 1},
+                            os.path.join(out_dir, f"epoch_{int(epoch)}.pt"))
             if is_main:
                 atomic_save({"model": model.state_dict(), "optimizer": optim.state_dict(), "iteration": it + 1,
                              "best_validation_ppl": best, "running_lr": running_lr, **({"config": cfg} if exact else {})},

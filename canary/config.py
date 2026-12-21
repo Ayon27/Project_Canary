@@ -27,15 +27,26 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_DATASETS_CACHE", DATA_DIR)
 
 MODELS = ("T0", "null", "background")  # with canaries, without canaries, without the works
+# Adversary 1: T0 with every canaried copy paraphrased by DIPPER at (lexical, order) diversity. adv_flat gets the
+# DIPPER input unparaphrased: newlines joined and @-@/@,@/@.@ undone (format control).
+ADVERSARIES = {"adv_light": (20, 0), "adv_medium": (40, 0), "adv_strong": (60, 60), "adv_flat": None}
 
 # early_stop_*: patience in epochs (0 = off); all models stop with the leader.
+# checkpoint: judge and mink_plus_plus use models/<m>/<checkpoint> (e.g. epoch_3) and write to eval_<checkpoint>/.
 CANARY = dict(K=100, alpha=0.01, block=2048, works_per_group=50, n_heldout=450,
               groups=[(f, r) for f in ("rand_alnum", "rand_words", "carrier") for r in (1, 5, 10)],
               min_sentences=10, length_margin=64, min_leak_tokens=20,
               selection_seed=1000, group_seed=1001, insertion_seed=1002, train_seed=42,
               mink_ratios=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
-              mink_text="clean_flat", mink_max_tokens=0, mink_checkpoint="",
-              early_stop_patience=0, early_stop_min_delta=0.001, early_stop_leader="T0", early_stop_wait=3600)
+              mink_text="clean_flat", mink_max_tokens=0, checkpoint="", model_set=MODELS,
+              early_stop_patience=0, early_stop_min_delta=0.001, early_stop_leader="T0", early_stop_wait=3600,
+              dipper=f"{DATA_DIR}/models--kalpeshk2011--dipper-paraphraser-xxl-no-context/snapshots/"
+                     "633d08ed9a9e1c88a9090d1a70a80cd91eb3dee0",
+              dipper_tokenizer="/datasets/ai/t5/hub/models--google--t5-v1_1-xxl/snapshots/"
+                               "3db67ab1af984cf10548a73467f0e5bca2aaaeb2",
+              sim_model=f"{DATA_DIR}/models--sentence-transformers--all-mpnet-base-v2/snapshots/"
+                        "e8c3b32edf5434bc2275fc9bab85f82640a19130",
+              paraphrase_seed=1003, paraphrase_batch=32, paraphrase_works=0)
 
 # Global batch = batch_size x grad_accum on any GPU count; eval_steps is also the checkpoint interval.
 QWEN = dict(model="qwen", tokenizer="Qwen/Qwen2.5-0.5B", eos="<|endoftext|>", dtype="int32", exact_decode=True,
@@ -58,6 +69,12 @@ EXPERIMENTS = {
     "ecp_wikitext": {**ECP_CANARY, "dataset": "wikitext", "epochs": 15},
     "qwen_pg19": {**CANARY, **QWEN, "dataset": "pg19", "epochs": 10, "eval_steps": 5000, "early_stop_patience": 1},
     "ecp_pg19": {**ECP_CANARY, "dataset": "pg19", "epochs": 30, "early_stop_patience": 1},
+    # Adversary 1 on WikiText; all models are evaluated at one epoch (--checkpoint epoch_<T0 best>). Qwen reuses
+    # qwen_wikitext_5ep's T0, null and background (all best at epoch 3); ECP retrains them with per-epoch weights.
+    "qwen_wikitext_adv": {**CANARY, **QWEN, "dataset": "wikitext", "checkpoint": "epoch_3",
+                          "model_set": MODELS + tuple(ADVERSARIES)},
+    "ecp_wikitext_adv": {**ECP_CANARY, "dataset": "wikitext", "epochs": 15,
+                         "model_set": MODELS + ("adv_light", "adv_medium", "adv_strong")},
     # Plain ECP pretraining (no canaries); exact_resume restores RNG state and checks the config.
     "ecp_pg19_pretrain": {**ECP24, "dataset": "pg19", "data_dir": f"{DATA_DIR}/pg19/tokens", "train_seed": 0,
                           "num_iterations": None, "tokens_per_param": 20.0, "save_every": 2000,

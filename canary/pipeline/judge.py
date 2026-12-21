@@ -5,7 +5,7 @@ import os
 import torch
 
 from ..models import ecp, qwen
-from ..utils import out, read_jsonl
+from ..utils import ev, out, read_jsonl
 from .canaries import candidate_tokens, rank_pvalue
 
 COLUMNS = ["model", "format", "repetition", "work_id", "cand_id", "is_released", "candidate", "loss", "rank"]
@@ -30,8 +30,8 @@ def losses(prefix, tails, feats, head, pad, width, chunk, device):
 
 def run(c, m):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-    s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m)
-    file = out(c, "judge", f"{m}.csv")
+    s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m, checkpoint=c["checkpoint"] or None)
+    file = ev(c, "judge", f"{m}.csv")
     with open(file + ".tmp", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)

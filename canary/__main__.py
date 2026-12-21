@@ -1,8 +1,9 @@
 """Run experiment stages; every config key is a flag. Outputs go to $OUTPUT_DIR/<name>; done stages are skipped
-unless --force. Use torchrun for the train stage only.
+unless --force. Use torchrun for the train and paraphrase stages only.
 
     python -m canary qwen_wikitext --name qwen_wikitext_5ep
     torchrun --standalone --nproc_per_node=2 -m canary ecp_pg19 train --models T0 --name ecp_pg19_es
+    torchrun --standalone --nproc_per_node=4 -m canary qwen_wikitext_adv paraphrase --models adv_light  # also torchrun
 """
 import argparse
 import ast
@@ -14,11 +15,11 @@ import time
 
 import numpy as np
 
-from .config import EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
+from .config import ADVERSARIES, EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
 from .data import prepare_ecp_eval
 from .models import ecp, qwen
-from .pipeline import corpora, judge, mink_plus_plus, report, works
-from .utils import early_stopper, out, plot_run, read_json
+from .pipeline import corpora, judge, mink_plus_plus, paraphrase, report, works
+from .utils import early_stopper, ev, out, plot_run, read_json
 
 
 def train(c, m=None):
@@ -39,14 +40,18 @@ def stages(c):
                 "eval": (ecp.evaluate, False, lambda m: out(c, "best.pt.eval_fp32.json")),
                 "plot": (plot_run, False, None)}
     train_done = lambda m: out(c, "models", m, "model.safetensors" if c["model"] == "qwen" else "train_done.json")
-    report_done = lambda m: (out(c, "report", "mink_plus_plus_summary.csv")
-                             if all(os.path.exists(out(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in MODELS)
-                             else out(c, "report", "detection_counts.csv"))
+    report_done = lambda m: (ev(c, "report", "adversary_by_kept.csv") if set(c["model_set"]) & set(ADVERSARIES)
+                             else ev(c, "report", "mink_plus_plus_summary.csv")
+                             if all(os.path.exists(ev(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in c["model_set"])
+                             else ev(c, "report", "detection_counts.csv"))
+    adv = lambda path: lambda m: out(c, *path(m)) if m in ADVERSARIES else c["out"]  # other models: nothing to do
     return {"works": (works.run, False, lambda m: out(c, "works", "works_manifest.jsonl")),
             "corpora": (corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
+            "paraphrase": (paraphrase.run, True, adv(lambda m: ("paraphrase", f"{m}.jsonl"))),
+            "adversary": (corpora.adversary, True, adv(lambda m: ("corpora", f"{m}_stream.npy"))),
             "train": (train, True, train_done),
-            "judge": (judge.run, True, lambda m: out(c, "judge", f"{m}.csv")),
-            "mink_plus_plus": (mink_plus_plus.run, True, lambda m: out(c, "mink_plus_plus", f"{m}_metrics.csv")),
+            "judge": (judge.run, True, lambda m: ev(c, "judge", f"{m}.csv")),
+            "mink_plus_plus": (mink_plus_plus.run, True, lambda m: ev(c, "mink_plus_plus", f"{m}_metrics.csv")),
             "report": (report.run, False, report_done),
             "plot": (plot_run, False, None)}
 
@@ -58,7 +63,8 @@ def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("experiment", choices=EXPERIMENTS)
     ap.add_argument("stages", nargs="*", help="default: all")
-    ap.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
+    models = EXPERIMENTS[exp].get("model_set", MODELS)
+    ap.add_argument("--models", nargs="+", choices=models, default=list(models))
     ap.add_argument("--name", default=exp, help="output folder under output/")
     ap.add_argument("--force", action="store_true", help="rerun even if the output exists")
     g = ap.add_argument_group(f"{exp} config")

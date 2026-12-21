@@ -10,8 +10,9 @@ import torch.nn.functional as F
 from sklearn.metrics import auc, roc_curve
 from tqdm import tqdm
 
+from ..config import ADVERSARIES
 from ..models import ecp, qwen
-from ..utils import encode, out, read_jsonl, tokenizer
+from ..utils import encode, ev, out, read_jsonl, tokenizer
 from .canaries import split_sentences
 
 SCORE_META_COLS = ["model", "split", "label", "work_id", "article_index", "format", "repetition", "n_tokens"]
@@ -141,7 +142,7 @@ def summarize(records, model_name, ratios, groups, alpha):
 def run(c, m):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     mode, ratios, max_tok = c["mink_text"], tuple(c["mink_ratios"]), int(c["mink_max_tokens"] or 0)
-    ckpt = c["mink_checkpoint"] or None
+    ckpt = c["checkpoint"] or None
     s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m, checkpoint=ckpt)
     scorer_kw = {k: s[k] for k in ("feats", "head", "pad", "width", "device")}
 
@@ -179,7 +180,7 @@ def run(c, m):
         ))
 
     methods = method_names(ratios)
-    scores_file = out(c, "mink_plus_plus", f"{m}_scores.csv")
+    scores_file = ev(c, "mink_plus_plus", f"{m}_scores.csv")
     with open(scores_file + ".tmp", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(SCORE_META_COLS + methods)
@@ -187,8 +188,19 @@ def run(c, m):
                      r["n_tokens"]] + [repr(r["scores"][k]) for k in methods] for r in records)
     os.replace(scores_file + ".tmp", scores_file)
 
+    # Utility: mean token loss of each work's text above, and of its fresh paraphrases (paraphrase/<adv>_eval.jsonl).
+    util = [[m, "original", r["work_id"], -r["scores"]["loss"]] for r in records if r["label"]]
+    for adv in ADVERSARIES:
+        path = out(c, "paraphrase", f"{adv}_eval.jsonl")
+        for p in read_jsonl(path) if os.path.exists(path) else []:
+            ids = (prefix_ids + encode(c, p["text"] + "\n"))[:c["block"]]
+            loss = -score_document(ids, len(prefix_ids), p["text"], (), **scorer_kw)[1]["loss"]
+            util.append([m, adv, p["work_id"], loss])
+    with open(ev(c, "mink_plus_plus", f"{m}_utility.csv"), "w", newline="") as f:
+        csv.writer(f).writerows([["model", "text", "work_id", "loss"]] + util)
+
     metric_rows = summarize(records, m, ratios, c["groups"], c["alpha"])
-    metrics_file = out(c, "mink_plus_plus", f"{m}_metrics.csv")
+    metrics_file = ev(c, "mink_plus_plus", f"{m}_metrics.csv")
     with open(metrics_file + ".tmp", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(METRIC_COLS)

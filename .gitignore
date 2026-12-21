@@ -14,3 +14,4 @@ figs/
 *.slurm
 *.sh
 *_report.md
+RESULTS.md

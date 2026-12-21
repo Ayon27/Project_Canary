@@ -18,6 +18,11 @@ def out(c, *parts):
     return p
 
 
+def ev(c, *parts):
+    """Evaluation output path: under eval_<checkpoint>/ when c["checkpoint"] is set, else the run folder."""
+    return out(c, *([f"eval_{c['checkpoint']}"] if c.get("checkpoint") else []), *parts)
+
+
 def write_json(file, obj):
     with open(file, "w") as f:
         json.dump(obj, f, indent=1)

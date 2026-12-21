@@ -63,7 +63,10 @@ def csv_logger(d, stop=None):
                 if state.global_step % self.steps_per_epoch:
                     metrics["eval_loss"] = float("inf")
 
-        def on_save(self, args, state, control, **kw):
+        def on_save(self, args, state, control, model=None, **kw):
+            epoch, end = divmod(state.global_step, self.steps_per_epoch)
+            if state.is_world_process_zero and end == 0 and model is not None:  # weights of every epoch
+                model.save_pretrained(os.path.join(d, f"epoch_{epoch}"))
             if stopped(state, stop):
                 control.should_training_stop = True
             if control.should_training_stop and state.is_world_process_zero:

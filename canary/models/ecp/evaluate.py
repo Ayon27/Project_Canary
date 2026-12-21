@@ -68,7 +68,7 @@ def scorer(c, m, checkpoint=None):
     d = out(c, "models", m, "")
     if checkpoint:
         assert os.path.basename(checkpoint) == checkpoint and checkpoint not in (".", ".."), checkpoint
-        name = checkpoint
+        name = checkpoint if checkpoint.endswith(".pt") else checkpoint + ".pt"  # epoch_3 -> epoch_3.pt
     else:
         name = "best.pt" if os.path.exists(d + "best.pt") else "last.pt"
     ck = torch.load(os.path.join(d, name), map_location="cpu", weights_only=True)

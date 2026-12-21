@@ -14,4 +14,8 @@ dependencies = [
     "pandas>=2.2.0",
     "scikit-learn>=1.5.0",
     "tqdm>=4.66.0",
+    "sentencepiece>=0.2.3",
+    "rapidfuzz>=4.0.1",
+    "scipy>=1.18.1",
+    "protobuf>=7.37.1",
 ]

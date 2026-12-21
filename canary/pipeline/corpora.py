@@ -2,11 +2,13 @@
 import itertools
 import os
 import random
+from collections import Counter
 
 import numpy as np
 
+from ..config import ADVERSARIES
 from ..data import dataset
-from ..utils import encode, out, read_jsonl, write_json
+from ..utils import encode, out, read_json, read_jsonl, write_json
 from .canaries import candidate_tokens
 
 
@@ -41,30 +43,44 @@ def null_hits(texts, works):
     return hits
 
 
-def run(c):
-    works, held = read_jsonl(out(c, "works", "works_manifest.jsonl")), read_jsonl(out(c, "works", "heldout_works.jsonl"))
+def layout(c, works):
+    """Background articles (without the works and held-out works), their tokens, and the copy order: one
+    (gap, work_id) per copy, sorted by the background article the copy goes before (insertion_seed)."""
+    held = read_jsonl(out(c, "works", "heldout_works.jsonl"))
     excluded = {w["article_index"] for w in works + held}
     bg_rows = [a for k, a in enumerate(dataset(c).train_articles()) if k not in excluded]
-    bg, docs, B = encode_background(c, bg_rows), [encode_work(c, w) for w in works], c["block"]
-    n_bg = int(sum(map(len, bg)))
-    np.save(out(c, "corpora", "background_stream.npy"), np.concatenate(bg))
-
+    bg = encode_background(c, bg_rows)
     rng = random.Random(c["insertion_seed"])
     copies = sorted(((rng.randint(0, len(bg)), w["work_id"]) for w in works for _ in range(w["repetition"])),
                     key=lambda x: x[0])
-    t0, null, spans, n, i = [], [], [], 0, 0  # spans: (work_id, doc start, canary start, canary end)
+    return bg_rows, bg, copies
+
+
+def interleave(bg, copies, doc):
+    """Stream with doc(work_id, k), the k-th copy of a work, before its background article; and each copy's start."""
+    parts, starts, seen, n, i = [], [], Counter(), 0, 0
     for gap in range(len(bg) + 1):
         while i < len(copies) and copies[i][0] == gap:
-            wt, wn, s, e = docs[copies[i][1]]
-            spans.append((copies[i][1], n, n + s, n + e))
-            t0.append(wt)
-            null.append(wn)
-            n, i = n + len(wt), i + 1
+            wid = copies[i][1]
+            parts.append(doc(wid, seen[wid]))
+            starts.append(n)
+            seen[wid], n, i = seen[wid] + 1, n + len(parts[-1]), i + 1
         if gap < len(bg):
-            t0.append(bg[gap])
-            null.append(bg[gap])
+            parts.append(bg[gap])
             n += len(bg[gap])
-    t0, null = np.concatenate(t0), np.concatenate(null)
+    return np.concatenate(parts), starts
+
+
+def run(c):
+    works = read_jsonl(out(c, "works", "works_manifest.jsonl"))
+    bg_rows, bg, copies = layout(c, works)
+    docs, B = [encode_work(c, w) for w in works], c["block"]
+    n_bg = int(sum(map(len, bg)))
+    np.save(out(c, "corpora", "background_stream.npy"), np.concatenate(bg))
+
+    t0, starts = interleave(bg, copies, lambda wid, k: docs[wid][0])
+    null, _ = interleave(bg, copies, lambda wid, k: docs[wid][1])
+    spans = [(wid, d, d + docs[wid][2], d + docs[wid][3]) for (_, wid), d in zip(copies, starts)]  # canary spans
 
     keep = np.ones(len(t0), bool)
     for wid, d, s, e in spans:
@@ -88,3 +104,26 @@ def run(c):
     with open(out(c, "corpora", "T0_stream.npy.tmp"), "wb") as f:
         np.save(f, t0)
     os.replace(f.name, out(c, "corpora", "T0_stream.npy"))  # written last: marks the stage as done
+
+
+def adversary(c, m):
+    """Stage adversary: the T0 layout with every canaried copy replaced by its text in paraphrase/<m>.jsonl. T0 is
+    rebuilt the same way and must match corpora/checks.json and copies.json, so only the copies differ."""
+    if m not in ADVERSARIES:
+        return
+    works = read_jsonl(out(c, "works", "works_manifest.jsonl"))
+    _, bg, copies = layout(c, works)
+    docs = [encode_work(c, w) for w in works]
+    t0, starts = interleave(bg, copies, lambda wid, k: docs[wid][0])
+    spans = [[wid, d, d + docs[wid][2], d + docs[wid][3]] for (_, wid), d in zip(copies, starts)]
+    assert len(t0) == read_json(out(c, "corpora", "checks.json"))["tokens"]["T0"], "T0 length differs"
+    assert spans == read_json(out(c, "corpora", "copies.json")), "T0 copy positions differ"
+    rows = read_jsonl(out(c, "paraphrase", f"{m}.jsonl"))
+    ids = encode(c, [c["eos"] + "\n" + p["text"] + "\n" for p in rows])
+    para = {(p["work_id"], p["copy"]): np.array(x, c["dtype"]) for p, x in zip(rows, ids)}
+    adv, _ = interleave(bg, copies, lambda wid, k: para[wid, k])
+    write_json(out(c, "corpora", f"{m}_checks.json"), dict(T0=len(t0), adversary=len(adv), copies=len(para),
+                                                           background=int(sum(map(len, bg)))))
+    with open(out(c, "corpora", f"{m}_stream.npy.tmp"), "wb") as f:
+        np.save(f, adv)
+    os.replace(f.name, out(c, "corpora", f"{m}_stream.npy"))
