@@ -86,3 +86,39 @@ EXPERIMENTS["qwen_pg19_adv"] = {**EXPERIMENTS["qwen_pg19"], "checkpoint": "epoch
                                 "model_set": MODELS + ("adv_light", "adv_medium", "adv_strong")}
 EXPERIMENTS["ecp_pg19_adv"] = {**EXPERIMENTS["ecp_pg19"], "checkpoint": "epoch_8",
                                "model_set": MODELS + ("adv_light", "adv_medium", "adv_strong")}
+
+# P1: FFW (Cui et al. 2025) + STAMP (Rastogi et al., ICML 2025) combined in one disjoint WikiText-103 corpus,
+# Option A pipeline (T0, null, background, adv_light/medium/strong), evaluated at epoch_1 and T0's best epoch.
+P1 = dict(
+    p1=True,
+    p1_exclude_runs=("qwen_wikitext_5ep", "ecp_wikitext_15ep"),
+    p1_check_tokenizers=("Qwen/Qwen2.5-0.5B", "bert-base-cased"),
+    p1_selection_seed=2000,
+    p1_gen_batch=16,
+    p1_mock_gen=False,
+    # FFW paper defaults (Cui et al. 2025: 1 fact x 256 docs via Llama-3.1-8B-Instruct, 1000 controls, z < -1.7)
+    ffw_n_facts=1,
+    ffw_n_heldout=50,
+    ffw_docs_per_fact=256,
+    ffw_K=1000,
+    ffw_z_thresh=-1.7,
+    ffw_seed=2001,
+    ffw_gen_model="/datasets/ai/llama3/hub/models--meta-llama--Meta-Llama-3.1-8B-Instruct/snapshots/"
+                  "0e9e39f249a16976918f6564b8830bc894c89659",
+    # STAMP paper defaults (Rastogi et al. ICML 2025: 600 items, 1 random public + 5 private = K=6,
+    # KGW gamma=0.25, delta=1.0, Llama-3-70B-Instruct main-table rephraser)
+    stamp_n_works=600,
+    stamp_n_heldout=600,
+    stamp_K=6,
+    stamp_gamma=0.25,
+    stamp_delta=1.0,
+    stamp_key_seed=2002,
+    stamp_gen_model="/datasets/ai/llama3/hub/models--meta-llama--Meta-Llama-3-70B-Instruct/snapshots/"
+                    "28bd9fa9d94b23cb6ded08f92d5672b2aabe695f",
+    length_margin=128,
+    model_set=MODELS + ("adv_light", "adv_medium", "adv_strong"),
+)
+EXPERIMENTS["qwen_wikitext_p1"] = {**CANARY, **QWEN, **P1, "dataset": "wikitext"}
+EXPERIMENTS["qwen_wikitext_p1_1ep"] = {**CANARY, **QWEN, **P1, "dataset": "wikitext", "epochs": 1,
+                                       "checkpoint": "epoch_1"}
+EXPERIMENTS["ecp_wikitext_p1"] = {**ECP_CANARY, **P1, "dataset": "wikitext", "epochs": 15}

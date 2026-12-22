@@ -18,7 +18,8 @@ import numpy as np
 from .config import ADVERSARIES, EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
 from .data import prepare_ecp_eval
 from .models import ecp, qwen
-from .pipeline import corpora, judge, mink_plus_plus, paraphrase, report, works
+from .pipeline import (corpora, ffw, judge, mink_plus_plus, p1_corpora, p1_paraphrase, p1_report, p1_works,
+                       paraphrase, report, stamp, works)
 from .utils import early_stopper, ev, out, plot_run, read_json
 
 
@@ -40,12 +41,28 @@ def stages(c):
                 "eval": (ecp.evaluate, False, lambda m: out(c, "best.pt.eval_fp32.json")),
                 "plot": (plot_run, False, None)}
     train_done = lambda m: out(c, "models", m, "model.safetensors" if c["model"] == "qwen" else "train_done.json")
+    dipper_adv = lambda path: lambda m: path(m) if ADVERSARIES.get(m) else c["out"]
+    if c.get("p1"):
+        return {
+            "p1_works": (p1_works.run, False, lambda m: out(c, "works", "stamp_works.jsonl")),
+            "ffw_facts": (ffw.generate_facts, False, lambda m: out(c, "p1_ffw", "facts_manifest.jsonl")),
+            "ffw_docs": (ffw.generate_docs, False, lambda m: out(c, "p1_ffw", "docs.jsonl")),
+            "stamp_versions": (stamp.generate_versions, False, lambda m: out(c, "p1_stamp", "versions.jsonl")),
+            "corpora": (p1_corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
+            "paraphrase": (p1_paraphrase.run, True, dipper_adv(lambda m: out(c, "paraphrase", f"{m}_stamp.jsonl"))),
+            "adversary": (p1_corpora.adversary, True, dipper_adv(lambda m: out(c, "corpora", f"{m}_stream.npy"))),
+            "train": (train, True, train_done),
+            "ffw_eval": (ffw.evaluate, True, lambda m: ev(c, "ffw", f"{m}_zscore.csv")),
+            "stamp_eval": (stamp.evaluate, True, lambda m: ev(c, "stamp", f"{m}_ttest.json")),
+            "mink_plus_plus": (p1_report.mink_eval, True, lambda m: ev(c, "mink_plus_plus", f"{m}_metrics.csv")),
+            "report": (p1_report.run, False, lambda m: ev(c, "report", "p1_stamp_summary.csv")),
+            "plot": (plot_run, False, None),
+        }
     report_done = lambda m: (ev(c, "report", "adversary_by_kept.csv") if set(c["model_set"]) & set(ADVERSARIES)
                              else ev(c, "report", "mink_plus_plus_summary.csv")
                              if all(os.path.exists(ev(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in c["model_set"])
                              else ev(c, "report", "detection_counts.csv"))
     adv = lambda path: lambda m: out(c, *path(m)) if m in ADVERSARIES else c["out"]  # other models: nothing to do
-    dipper_adv = lambda path: lambda m: path(m) if ADVERSARIES.get(m) else c["out"]
     return {"works": (works.run, False, lambda m: out(c, "works", "works_manifest.jsonl")),
             "corpora": (corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
             "paraphrase": (paraphrase.run, True, adv(lambda m: ("paraphrase", f"{m}.jsonl"))),
