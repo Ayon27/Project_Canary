@@ -10,6 +10,7 @@ slurm/
 jobs/
 logs/
 figs/
+results_package/
 
 *.slurm
 *.sh
