@@ -30,8 +30,16 @@ def train(c, m=None):
         d = c["data_dir"]
         return ecp.train(c, np.memmap(f"{d}/train.uint16.bin", np.uint16, mode="r"), d, c["out"],
                          sha=read_json(f"{d}/train.manifest.json")["sha256"])
-    ecp.train(c, np.load(out(c, "corpora", f"{m}_stream.npy"), mmap_mode="r"), out(c, "eval_data"),
+    stream = out(c, "corpora", f"{m}_stream.npy")
+    ecp.train(c, np.load(stream, mmap_mode="r"), out(c, "eval_data"),
               out(c, "models", m), prepare=lambda: prepare_ecp_eval(c), stop=early_stopper(c, m))
+    if (int(os.environ.get("RANK", 0)) == 0
+            and os.path.exists(out(c, "models", m, "train_done.json"))
+            and os.path.exists(out(c, "models", m, "best.pt"))
+            and os.path.isfile(stream)
+            and not os.path.islink(stream)
+            and not os.path.islink(os.path.dirname(stream))):
+        os.remove(stream)
 
 
 def stages(c):

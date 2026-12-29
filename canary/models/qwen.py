@@ -25,6 +25,21 @@ class Blocks(torch.utils.data.Dataset):
         return {"input_ids": x, "labels": x}
 
 
+def _save_bf16(model, path):
+    """Save weights in bf16 on CPU without mutating fp32 master weights or allocating GPU VRAM."""
+    raw = model.module if hasattr(model, "module") else model
+    seen, sd = {}, {}
+    for k, v in raw.state_dict().items():
+        if v.is_floating_point():
+            key = (v.data_ptr(), v.shape, v.stride())
+            if key not in seen:
+                seen[key] = v.detach().to(device="cpu", dtype=torch.bfloat16)
+            sd[k] = seen[key]
+        else:
+            sd[k] = v.detach().cpu()
+    raw.save_pretrained(path, state_dict=sd)
+
+
 def stopped(state, stop):
     """True at an epoch end where stop(epoch) ends training."""
     epoch, end = divmod(state.global_step, int(state.max_steps // state.num_train_epochs))
@@ -68,7 +83,7 @@ def csv_logger(d, stop=None):
         def on_save(self, args, state, control, model=None, **kw):
             epoch, end = divmod(state.global_step, self.steps_per_epoch)
             if state.is_world_process_zero and end == 0 and model is not None:  # weights of every epoch
-                model.save_pretrained(os.path.join(d, f"epoch_{epoch}"))
+                _save_bf16(model, os.path.join(d, f"epoch_{epoch}"))
             if stopped(state, stop):
                 control.should_training_stop = True
             if control.should_training_stop and state.is_world_process_zero:
@@ -106,7 +121,7 @@ def train(c, m):
         gradient_checkpointing=c.get("gradient_checkpointing", False),
         gradient_checkpointing_kwargs={"use_reentrant": False} if c.get("gradient_checkpointing", False) else None,
         eval_strategy="steps", eval_steps=c["eval_steps"], save_strategy="steps", save_steps=c["eval_steps"],
-        save_total_limit=2, load_best_model_at_end=True, metric_for_best_model="eval_loss",
+        save_total_limit=1, load_best_model_at_end=True, metric_for_best_model="eval_loss",
         greater_is_better=False, logging_steps=25, dataloader_num_workers=4, seed=seed, data_seed=seed,
         ddp_find_unused_parameters=False, report_to="none")
     val = prepare_lm_datasets({"validation": dataset(c).split_rows("validation", c["eos"])}, tok, B,
@@ -120,12 +135,17 @@ def train(c, m):
         trainer._load_from_checkpoint(state.best_model_checkpoint or last)  # best whole-epoch checkpoint
     else:
         trainer.train(resume_from_checkpoint=last)  # load_best_model_at_end loads the best whole epoch
-        trainer.save_model(os.path.join(d, "last"))
-    trainer.save_model(d)  # best weights; config.json marks the stage done
+    trainer.accelerator.wait_for_everyone()
+    if trainer.is_world_process_zero():
+        _save_bf16(trainer.model, d)  # best weights; config.json marks the stage done
+    trainer.accelerator.wait_for_everyone()
     if trainer.is_world_process_zero() and os.path.exists(os.path.join(d, "config.json")):
         for ck in glob.glob(os.path.join(d, "checkpoint-*")):
             shutil.rmtree(ck, ignore_errors=True)
         shutil.rmtree(os.path.join(d, "last"), ignore_errors=True)
+        stream = out(c, "corpora", f"{m}_stream.npy")
+        if os.path.isfile(stream) and not os.path.islink(stream) and not os.path.islink(os.path.dirname(stream)):
+            os.remove(stream)
 
 
 def scorer(c, m, checkpoint=None):

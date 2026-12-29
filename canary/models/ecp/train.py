@@ -224,5 +224,12 @@ def train(c, tokens, eval_dir, out_dir, sha=None, prepare=None, stop=None):
             break
     if is_main:
         write_json(os.path.join(out_dir, "train_done.json"), dict(iteration=done, epoch=done / steps_per_epoch))
+    barrier()
+    if is_main and os.path.exists(best_path) and os.path.exists(os.path.join(out_dir, "train_done.json")):
+        for p in [last_path] + [os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith("rng_rank")]:
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
     if world > 1:
         dist.destroy_process_group()
