@@ -8,7 +8,7 @@ from collections import Counter
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
-from ..config import ADVERSARIES
+from ..config import ADVERSARIES, CLEAN_MODELS
 from ..utils import ev, out, read_csv, read_json
 from .judge import COLUMNS
 from .mink_plus_plus import METRIC_COLS
@@ -89,7 +89,9 @@ def adversary_report(c, rows):
         hp_path = ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv")
         if os.path.exists(hp_path):
             held_para[m] = {int(r["article_index"]): float(r["loss"]) for r in read_csv(hp_path)}
-    surv = {m: read_csv(out(c, "paraphrase", f"{m}_survival.csv")) for m in trained(c) if m in ADVERSARIES}
+    surv = {m: read_csv(out(c, "paraphrase", f"{m}_survival.csv"))
+            for m in trained(c) if (m in ADVERSARIES or m in CLEAN_MODELS)
+            and os.path.exists(out(c, "paraphrase", f"{m}_survival.csv"))}
     res, kept = [], []
     for scope, keep in scopes(c):
         ids = [w for w, fr in works.items() if keep(*fr)]
@@ -177,5 +179,5 @@ def run(c):
         compare += [[r["scope"], "passive", r["model"], r["method"], "heldout", r["auroc"], r["tpr01"], r["fpr01"],
                      r["tpr_j"], r["fpr_j"], r["n_pos"], r["n_neg"]] for r in mink]
     write_csv(ev(c, "report", "active_vs_passive.csv"), [COMPARE_COLS] + compare)
-    if any(m in ADVERSARIES for m in c["model_set"]):
+    if any(m in ADVERSARIES or m in CLEAN_MODELS for m in c["model_set"]):
         adversary_report(c, rows)

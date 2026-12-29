@@ -14,8 +14,12 @@ def _layout(c, stamp_works, ffw_docs):
     """Background articles (excluding STAMP members + heldout) and deterministic insertion gaps."""
     held = read_jsonl(out(c, "works", "stamp_heldout.jsonl"))
     excluded = {int(w["article_index"]) for w in stamp_works + held}
-    bg_rows = [a for k, a in enumerate(dataset(c).train_articles()) if k not in excluded]
+    D = dataset(c)
+    bg_rows = [a for k, a in enumerate(D.train_articles()) if k not in excluded]
     bg = encode_background(c, bg_rows)
+    del bg_rows
+    if hasattr(D, "books") and hasattr(D.books, "cache_clear"):
+        D.books.cache_clear()
 
     rng = random.Random(c["insertion_seed"])
     stamp_slots = [(rng.randint(0, len(bg)), "stamp", int(w["work_id"]), 0) for w in stamp_works]
@@ -64,27 +68,37 @@ def run(c):
     n_stamp_pub = int(sum(map(len, pub_stamp_ids.values())))
     n_ffw = int(sum(map(len, ffw_ids.values())))
 
+    # Write and free each stream sequentially to avoid holding 3x full PG-19 streams in RAM simultaneously
     bg_stream = np.concatenate(bg)
+    p_bg = out(c, "corpora", "background_stream.npy")
+    with open(p_bg + ".tmp", "wb") as f:
+        np.save(f, bg_stream)
+    os.replace(p_bg + ".tmp", p_bg)
+    del bg_stream
+
     null_stream = _interleave(bg, null_slots, lambda k, w, cp: orig_stamp_ids[w])
+    n_null = len(null_stream)
+    assert n_null == n_bg + n_stamp_orig
+    p_null = out(c, "corpora", "null_stream.npy")
+    with open(p_null + ".tmp", "wb") as f:
+        np.save(f, null_stream)
+    os.replace(p_null + ".tmp", p_null)
+    del null_stream
+
     t0_stream = _interleave(bg, t0_slots, lambda k, w, cp: pub_stamp_ids[w] if k == "stamp" else ffw_ids[(w, cp)])
-    assert len(null_stream) == n_bg + n_stamp_orig
-    assert len(t0_stream) == n_bg + n_stamp_pub + n_ffw
+    n_t0 = len(t0_stream)
+    assert n_t0 == n_bg + n_stamp_pub + n_ffw
 
     write_json(out(c, "corpora", "p1_checks.json"), dict(
         tokens=dict(
             background=n_bg, stamp_original=n_stamp_orig, stamp_public=n_stamp_pub, ffw=n_ffw,
-            null=len(null_stream), T0=len(t0_stream), T0_blocks=len(t0_stream) // c["block"],
-            ffw_share=n_ffw / len(t0_stream), stamp_share=n_stamp_pub / len(t0_stream),
+            null=n_null, T0=n_t0, T0_blocks=n_t0 // c["block"],
+            ffw_share=n_ffw / n_t0, stamp_share=n_stamp_pub / n_t0,
         ),
         counts=dict(background_articles=len(bg), stamp_works=len(stamp_works), ffw_docs=len(ffw_docs)),
     ))
     write_json(out(c, "corpora", "p1_slots.json"), t0_slots)
 
-    for name, arr in (("background_stream.npy", bg_stream), ("null_stream.npy", null_stream)):
-        p = out(c, "corpora", name)
-        with open(p + ".tmp", "wb") as f:
-            np.save(f, arr)
-        os.replace(p + ".tmp", p)
     p = out(c, "corpora", "T0_stream.npy")
     with open(p + ".tmp", "wb") as f:
         np.save(f, t0_stream)

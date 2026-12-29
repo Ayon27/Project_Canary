@@ -10,6 +10,7 @@ import datetime
 import math
 import os
 import random
+import re
 
 import numpy as np
 import torch
@@ -87,18 +88,27 @@ def sample_candidates(entity, K, rng):
     return cands, idx
 
 
-def select_entities(n_total, seed, forbidden_corpus_text=""):
-    """Select n_total unique fictitious entity names verified absent from forbidden_corpus_text."""
+_ENTITY_SCAN_RE = re.compile(
+    r"\b(" + "|".join(re.escape(a) for a in ENTITY_ADJ) + r")(?:\s+|-|\s+@-@\s+)("
+    + "|".join(re.escape(b) for b in ENTITY_NOUN) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def select_entities(n_total, seed, forbidden_corpus_text="", forbidden_iter=None):
+    """Select n_total unique fictitious entity names verified absent from corpus (streaming-safe for PG-19)."""
     pool = [f"{a} {b}" for a in ENTITY_ADJ for b in ENTITY_NOUN]
     random.Random(seed).shuffle(pool)
-    lower = " ".join(forbidden_corpus_text.lower().replace(" @-@ ", " ").split())
-    chosen = []
-    for name in pool:
-        if lower and name.lower() in lower:
-            continue
-        chosen.append(name)
-        if len(chosen) == n_total:
-            break
+    hits = set()
+    if forbidden_corpus_text:
+        for m in _ENTITY_SCAN_RE.finditer(forbidden_corpus_text):
+            hits.add(f"{m.group(1).lower()} {m.group(2).lower()}")
+    if forbidden_iter is not None:
+        for chunk in forbidden_iter:
+            if chunk:
+                for m in _ENTITY_SCAN_RE.finditer(chunk):
+                    hits.add(f"{m.group(1).lower()} {m.group(2).lower()}")
+    chosen = [name for name in pool if name.lower() not in hits][:n_total]
     assert len(chosen) == n_total, f"only found {len(chosen)} collision-free entity names (need {n_total})"
     return chosen
 
@@ -106,14 +116,18 @@ def select_entities(n_total, seed, forbidden_corpus_text=""):
 def generate_facts(c):
     """Stage ffw_facts: build facts_manifest.jsonl with N_member + N_heldout groups, K exchangeable candidates each."""
     n_mem, n_ho, K = c["ffw_n_facts"], c["ffw_n_heldout"], c["ffw_K"]
-    bg_text = ""
-    if not c.get("p1_mock_gen"):
+
+    def _corpus_iter():
         D = dataset(c)
-        bg_parts = [r for a in D.train_articles() for r in a]
+        for a in D.train_articles():
+            for r in a:
+                yield r
         for sp in ("validation", "test"):
-            bg_parts += D.split_rows(sp)
-        bg_text = " ".join(bg_parts)
-    entities = select_entities(n_mem + n_ho, c["ffw_seed"], bg_text)
+            for r in D.split_rows(sp):
+                yield r
+
+    entities = select_entities(n_mem + n_ho, c["ffw_seed"],
+                               forbidden_iter=None if c.get("p1_mock_gen") else _corpus_iter())
     rng = random.Random(c["ffw_seed"] + 1)
 
     rows = []
@@ -176,6 +190,10 @@ def generate_docs(c):
     model = AutoModelForCausalLM.from_pretrained(gen_model, dtype=torch.bfloat16, device_map=dev_map).eval()
     in_dev = model.device if dev_map == "auto" else dev
 
+    eos_ids = list(dict.fromkeys(
+        i for i in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot_id|>"))
+        if isinstance(i, int) and i >= 0
+    ))
     my_idx = list(range(len(jobs)))[rank::world]
     torch.manual_seed(c["ffw_seed"] + 100 + rank)
     res = {}
@@ -189,7 +207,7 @@ def generate_docs(c):
         in_len = enc["input_ids"].shape[1]
         with torch.inference_mode():
             gen = model.generate(**enc, do_sample=True, temperature=0.8, top_p=0.95,
-                                 max_new_tokens=280, pad_token_id=tok.pad_token_id)
+                                 max_new_tokens=384, eos_token_id=eos_ids, pad_token_id=tok.pad_token_id)
         texts = tok.batch_decode(gen[:, in_len:], skip_special_tokens=True)
         for i, txt in zip(idxs, texts):
             cleaned = " ".join(txt.strip().split())

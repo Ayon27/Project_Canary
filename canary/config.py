@@ -30,6 +30,8 @@ MODELS = ("T0", "null", "background")  # with canaries, without canaries, withou
 # Adversary 1: T0 with every canaried copy paraphrased by DIPPER at (lexical, order) diversity. adv_flat gets the
 # DIPPER input unparaphrased: newlines joined and @-@/@,@/@.@ undone (format control).
 ADVERSARIES = {"adv_light": (20, 0), "adv_medium": (40, 0), "adv_strong": (60, 60), "adv_flat": None}
+# Corpus cleaning conditions: routine pretraining filters (Gopher + C4 + MinHash + CCNet KenLM) & canary-aware outlier LM.
+CLEAN_MODELS = ("clean_routine", "clean_canary_aware")
 
 # early_stop_*: patience in epochs (0 = off); all models stop with the leader.
 # checkpoint: judge and mink_plus_plus use models/<m>/<checkpoint> (e.g. epoch_3) and write to eval_<checkpoint>/.
@@ -52,7 +54,8 @@ CANARY = dict(K=100, alpha=0.01, block=2048, works_per_group=50, n_heldout=450,
 QWEN = dict(model="qwen", tokenizer="Qwen/Qwen2.5-0.5B", eos="<|endoftext|>", dtype="int32", exact_decode=True,
             arch=dict(hidden_size=896, intermediate_size=4864, num_hidden_layers=24, num_attention_heads=14,
                       num_key_value_heads=2),
-            epochs=5, batch_size=2, grad_accum=16, eval_steps=300)
+            epochs=5, batch_size=2, grad_accum=16, eval_steps=300, lr=4e-4,
+            pretrained_model="", gradient_checkpointing=False)
 
 # ECP-24 (214,646,596 parameters). Global batch 16 = authors' batch 8 x 2 accumulation steps.
 ECP24 = dict(model="ecp", tokenizer="bert-base-cased", eos="[SEP]", dtype="uint16", exact_decode=False,
@@ -122,3 +125,60 @@ EXPERIMENTS["qwen_wikitext_p1"] = {**CANARY, **QWEN, **P1, "dataset": "wikitext"
 EXPERIMENTS["qwen_wikitext_p1_1ep"] = {**CANARY, **QWEN, **P1, "dataset": "wikitext", "epochs": 1,
                                        "checkpoint": "epoch_1"}
 EXPERIMENTS["ecp_wikitext_p1"] = {**ECP_CANARY, **P1, "dataset": "wikitext", "epochs": 15}
+
+# Task 3: Routine pretraining cleaning + canary-aware outlier-sentence cleaning defaults.
+CLEAN = dict(
+    clean_c4_min_words=5,
+    clean_c4_min_sentences=3,
+    clean_dedup_threshold=0.8,
+    clean_dedup_ngram=5,
+    clean_max_ppl=1500.0,
+    clean_kenlm_arpa=f"{DATA_DIR}/models--edugp--kenlm/snapshots/3fbe35c83b1a39f420a345b7c96a186c8030d834/wikipedia/en.arpa.bin",
+    clean_kenlm_sp=f"{DATA_DIR}/models--edugp--kenlm/snapshots/3fbe35c83b1a39f420a345b7c96a186c8030d834/wikipedia/en.sp.model",
+    clean_lm_model="/datasets/ai/qwen2/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
+    clean_outlier_z=3.0,
+    clean_mock=False,
+)
+
+# Task 1: WikiText-103 FFW rerun with 25 fictitious facts (each x 256 docs, K=1000).
+FFW25 = {**P1, **CLEAN, "ffw_n_facts": 25, "stamp_n_works": 0, "stamp_n_heldout": 0}
+EXPERIMENTS["qwen_wikitext_ffw"] = {**CANARY, **QWEN, **FFW25, "dataset": "wikitext"}
+EXPERIMENTS["qwen_wikitext_ffw_1ep"] = {**CANARY, **QWEN, **FFW25, "dataset": "wikitext", "epochs": 1,
+                                        "checkpoint": "epoch_1"}
+EXPERIMENTS["ecp_wikitext_ffw"] = {**ECP_CANARY, **FFW25, "dataset": "wikitext", "epochs": 15}
+
+# Task 2: PG-19 STAMP (600 works, K=6) + FFW (25 facts x 256 docs, K=1000) in one disjoint PG-19 corpus.
+PG19_P1 = {**P1, **CLEAN, "p1_exclude_runs": ("qwen_pg19_adv", "ecp_pg19_adv"),
+           "ffw_n_facts": 25, "paraphrase_batch": 12, "early_stop_wait": 28800}
+EXPERIMENTS["qwen_pg19_p1"] = {**EXPERIMENTS["qwen_pg19"], **PG19_P1, "dataset": "pg19"}
+EXPERIMENTS["ecp_pg19_p1"] = {**EXPERIMENTS["ecp_pg19"], **PG19_P1, "dataset": "pg19"}
+
+# Task 3: Routine + canary-aware cleaning experiments on WikiText-103 (Canaries, STAMP, FFW-25).
+EXPERIMENTS["qwen_wikitext_clean"] = {**CANARY, **QWEN, **CLEAN, "dataset": "wikitext", "checkpoint": "epoch_3",
+                                      "model_set": MODELS + CLEAN_MODELS}
+EXPERIMENTS["ecp_wikitext_clean"] = {**ECP_CANARY, **CLEAN, "dataset": "wikitext", "epochs": 15,
+                                     "checkpoint": "epoch_10", "model_set": MODELS + CLEAN_MODELS}
+EXPERIMENTS["qwen_wikitext_p1_clean"] = {**EXPERIMENTS["qwen_wikitext_p1"], **CLEAN,
+                                         "model_set": MODELS + CLEAN_MODELS}
+EXPERIMENTS["ecp_wikitext_p1_clean"] = {**EXPERIMENTS["ecp_wikitext_p1"], **CLEAN,
+                                        "model_set": MODELS + CLEAN_MODELS}
+EXPERIMENTS["qwen_wikitext_ffw_clean"] = {**EXPERIMENTS["qwen_wikitext_ffw"],
+                                          "model_set": MODELS + CLEAN_MODELS}
+EXPERIMENTS["ecp_wikitext_ffw_clean"] = {**EXPERIMENTS["ecp_wikitext_ffw"],
+                                         "model_set": MODELS + CLEAN_MODELS}
+
+# Task 4: Larger pretrained model (Qwen2.5-1.5B) continued pretraining on WikiText-103 with Canaries + STAMP + FFW-25.
+QWEN15B_SNAP = f"{DATA_DIR}/models--Qwen--Qwen2.5-1.5B/snapshots/8faed761d45a263340a0528343f099c05c9a4323"
+EXPERIMENTS["qwen15b_wikitext_all"] = {
+    **CANARY, **QWEN, **P1, **CLEAN,
+    "dataset": "wikitext",
+    "combined": True,
+    "pretrained_model": QWEN15B_SNAP,
+    "tokenizer": QWEN15B_SNAP,
+    "lr": 2e-5,
+    "epochs": 3,
+    "gradient_checkpointing": True,
+    "ffw_n_facts": 25,
+    "p1_mink_subdir": "stamp_mink",
+    "model_set": MODELS + ("adv_strong",),
+}

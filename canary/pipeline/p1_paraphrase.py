@@ -94,7 +94,9 @@ def run(c, m):
 
     # Fresh DIPPER paraphrase of original member + held-out STAMP works with a new seed (eval-only utility)
     t1 = time.time()
-    if c.get("p1_mock_gen"):
+    if not eval_src:
+        eval_para = []
+    elif c.get("p1_mock_gen"):
         eval_para = [[w for w in ws] for ws in eval_src]
     else:
         eval_para = dipper(c, lex, order, eval_src, c["paraphrase_seed"] + 1)
@@ -109,8 +111,8 @@ def run(c, m):
             sims_f = [1.0] * sum(map(len, s_f))
             sims_sp = [1.0] * sum(map(len, s_sp))
         else:
-            sims_f = semantic(c, [(a, b) for s, p in zip(s_f, p_f) for a, b in zip(s, p)])
-            sims_sp = semantic(c, [(a, b) for s, p in zip(s_sp, p_sp) for a, b in zip(s, p)])
+            sims_f = semantic(c, [(a, b) for s, p in zip(s_f, p_f) for a, b in zip(s, p)]) if s_f else []
+            sims_sp = semantic(c, [(a, b) for s, p in zip(s_sp, p_sp) for a, b in zip(s, p)]) if s_sp else []
 
         # 1) FFW per-copy survival
         ffw_texts = [" ".join(p).strip() or d["text"] for d, p in zip(ffw_docs, p_f)]
@@ -125,26 +127,28 @@ def run(c, m):
         os.replace(p_fs + ".tmp", p_fs)
 
         # 2) STAMP per-copy KGW survival (measured in generator's tokenizer!)
-        kgw_tok = _kgw_tokenizer(c)
-        gamma = c["stamp_gamma"]
-        stamp_texts = [" ".join(p).strip() or v["text"] for v, p in zip(stamp_pub, p_sp)]
-        stamp_surv, cur = [], 0
-        for v, s, pt in zip(stamp_pub, s_sp, stamp_texts):
-            seg = sims_sp[cur:cur + len(s)]
-            cur += len(s)
-            src_t = " ".join(s)
-            ids_b = kgw_tok(v["text"], add_special_tokens=False)["input_ids"]
-            ids_a = kgw_tok(pt, add_special_tokens=False)["input_ids"]
-            zb, gb = kgw_zscore(ids_b, v["key"], len(kgw_tok), gamma)
-            za, ga = kgw_zscore(ids_a, v["key"], len(kgw_tok), gamma)
-            stamp_surv.append([
-                v["work_id"], 0, v["key"], round(zb, 4), round(za, 4), round(gb, 4), round(ga, 4),
-                int(za >= 2.0), int(za >= 1.0), unigram_f1(src_t, pt), order_tau(src_t, pt), sum(seg) / max(len(seg), 1),
-            ])
-        p_ss = out(c, "paraphrase", f"{m}_stamp_survival.csv")
-        with open(p_ss + ".tmp", "w", newline="") as f:
-            csv.writer(f).writerows([STAMP_SURV_COLS] + stamp_surv)
-        os.replace(p_ss + ".tmp", p_ss)
+        stamp_texts, stamp_surv = [], []
+        if stamp_pub:
+            kgw_tok = _kgw_tokenizer(c)
+            gamma = c["stamp_gamma"]
+            stamp_texts = [" ".join(p).strip() or v["text"] for v, p in zip(stamp_pub, p_sp)]
+            cur = 0
+            for v, s, pt in zip(stamp_pub, s_sp, stamp_texts):
+                seg = sims_sp[cur:cur + len(s)]
+                cur += len(s)
+                src_t = " ".join(s)
+                ids_b = kgw_tok(v["text"], add_special_tokens=False)["input_ids"]
+                ids_a = kgw_tok(pt, add_special_tokens=False)["input_ids"]
+                zb, gb = kgw_zscore(ids_b, v["key"], len(kgw_tok), gamma)
+                za, ga = kgw_zscore(ids_a, v["key"], len(kgw_tok), gamma)
+                stamp_surv.append([
+                    v["work_id"], 0, v["key"], round(zb, 4), round(za, 4), round(gb, 4), round(ga, 4),
+                    int(za >= 2.0), int(za >= 1.0), unigram_f1(src_t, pt), order_tau(src_t, pt), sum(seg) / max(len(seg), 1),
+                ])
+            p_ss = out(c, "paraphrase", f"{m}_stamp_survival.csv")
+            with open(p_ss + ".tmp", "w", newline="") as f:
+                csv.writer(f).writerows([STAMP_SURV_COLS] + stamp_surv)
+            os.replace(p_ss + ".tmp", p_ss)
 
         write_json(out(c, "paraphrase", f"{m}_cost.json"), dict(
             gpus=world, gpu_hours=gpu_hours, eval_gpu_hours=eval_gpu_hours, ffw_docs=n_f, stamp_docs=n_sp,

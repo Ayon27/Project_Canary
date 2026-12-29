@@ -15,11 +15,11 @@ import time
 
 import numpy as np
 
-from .config import ADVERSARIES, EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
+from .config import ADVERSARIES, CLEAN_MODELS, EXPERIMENTS, MODELS, OUTPUT_ROOT, ROOT
 from .data import prepare_ecp_eval
 from .models import ecp, qwen
-from .pipeline import (corpora, ffw, judge, mink_plus_plus, p1_corpora, p1_paraphrase, p1_report, p1_works,
-                       paraphrase, report, stamp, works)
+from .pipeline import (cleaning, combined, corpora, ffw, judge, mink_plus_plus, p1_corpora, p1_paraphrase,
+                       p1_report, p1_works, paraphrase, report, stamp, works)
 from .utils import early_stopper, ev, out, plot_run, read_json
 
 
@@ -40,8 +40,29 @@ def stages(c):
         return {"train": (train, False, None),
                 "eval": (ecp.evaluate, False, lambda m: out(c, "best.pt.eval_fp32.json")),
                 "plot": (plot_run, False, None)}
-    train_done = lambda m: out(c, "models", m, "model.safetensors" if c["model"] == "qwen" else "train_done.json")
+    train_done = lambda m: out(c, "models", m, "config.json" if c["model"] == "qwen" else "train_done.json")
     dipper_adv = lambda path: lambda m: path(m) if ADVERSARIES.get(m) else c["out"]
+    clean_done = lambda m: out(c, "corpora", f"{m}_stream.npy") if m in CLEAN_MODELS else c["out"]
+    if c.get("combined"):
+        def _combined_report(cfg):
+            report.run(cfg)
+            p1_report.run(cfg)
+
+        return {
+            "corpora": (combined.run_corpora, False, lambda m: out(c, "corpora", "T0_stream.npy")),
+            "adversary": (combined.adversary, True, dipper_adv(lambda m: out(c, "corpora", f"{m}_stream.npy"))),
+            "train": (train, True, train_done),
+            "judge": (judge.run, True, lambda m: ev(c, "judge", f"{m}.csv")),
+            "mink_plus_plus": (mink_plus_plus.run, True, lambda m: ev(c, "mink_plus_plus", f"{m}_metrics.csv")),
+            "heldout_utility": (mink_plus_plus.heldout_utility, True,
+                                dipper_adv(lambda m: ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv"))),
+            "ffw_eval": (ffw.evaluate, True, lambda m: ev(c, "ffw", f"{m}_zscore.csv")),
+            "stamp_eval": (stamp.evaluate, True, lambda m: ev(c, "stamp", f"{m}_ttest.json")),
+            "p1_mink": (p1_report.mink_eval, True,
+                        lambda m: ev(c, c.get("p1_mink_subdir", "stamp_mink"), f"{m}_metrics.csv")),
+            "report": (_combined_report, False, lambda m: ev(c, "report", "p1_stamp_summary.csv")),
+            "plot": (plot_run, False, None),
+        }
     if c.get("p1"):
         return {
             "p1_works": (p1_works.run, False, lambda m: out(c, "works", "stamp_works.jsonl")),
@@ -51,6 +72,7 @@ def stages(c):
             "corpora": (p1_corpora.run, False, lambda m: out(c, "corpora", "T0_stream.npy")),
             "paraphrase": (p1_paraphrase.run, True, dipper_adv(lambda m: out(c, "paraphrase", f"{m}_stamp.jsonl"))),
             "adversary": (p1_corpora.adversary, True, dipper_adv(lambda m: out(c, "corpora", f"{m}_stream.npy"))),
+            "clean": (cleaning.run_p1, True, clean_done),
             "train": (train, True, train_done),
             "ffw_eval": (ffw.evaluate, True, lambda m: ev(c, "ffw", f"{m}_zscore.csv")),
             "stamp_eval": (stamp.evaluate, True, lambda m: ev(c, "stamp", f"{m}_ttest.json")),
@@ -58,7 +80,8 @@ def stages(c):
             "report": (p1_report.run, False, lambda m: ev(c, "report", "p1_stamp_summary.csv")),
             "plot": (plot_run, False, None),
         }
-    report_done = lambda m: (ev(c, "report", "adversary_by_kept.csv") if set(c["model_set"]) & set(ADVERSARIES)
+    report_done = lambda m: (ev(c, "report", "adversary_by_kept.csv")
+                             if set(c["model_set"]) & (set(ADVERSARIES) | set(CLEAN_MODELS))
                              else ev(c, "report", "mink_plus_plus_summary.csv")
                              if all(os.path.exists(ev(c, "mink_plus_plus", f"{x}_metrics.csv")) for x in c["model_set"])
                              else ev(c, "report", "detection_counts.csv"))
@@ -69,6 +92,7 @@ def stages(c):
             "paraphrase_heldout": (paraphrase.run_heldout, True,
                                    dipper_adv(lambda m: out(c, "paraphrase", f"{m}_heldout_eval.jsonl"))),
             "adversary": (corpora.adversary, True, adv(lambda m: ("corpora", f"{m}_stream.npy"))),
+            "clean": (cleaning.run_p0, True, clean_done),
             "train": (train, True, train_done),
             "judge": (judge.run, True, lambda m: ev(c, "judge", f"{m}.csv")),
             "mink_plus_plus": (mink_plus_plus.run, True, lambda m: ev(c, "mink_plus_plus", f"{m}_metrics.csv")),

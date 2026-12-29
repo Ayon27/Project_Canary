@@ -54,7 +54,7 @@ def dipper(c, lex, order, docs, seed):
     res = {}
     for b in range(0, len(jobs), c["paraphrase_batch"]):
         idx = jobs[b:b + c["paraphrase_batch"]]
-        enc = tok([flat[i][2] for i in idx], return_tensors="pt", padding=True).to(dev)
+        enc = tok([flat[i][2] for i in idx], return_tensors="pt", padding=True, truncation=True, max_length=512).to(dev)
         with torch.inference_mode():
             gen = model.generate(**enc, do_sample=True, top_p=0.75, top_k=0, max_length=512)
         res.update(zip(idx, tok.batch_decode(gen, skip_special_tokens=True)))

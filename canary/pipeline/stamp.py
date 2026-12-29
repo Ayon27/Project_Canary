@@ -23,6 +23,14 @@ from .canaries import rank_pvalue
 from .mink_plus_plus import score_document
 
 _HEADING_RE = re.compile(r"^=+\s+.*\s+=+$")
+_PREAMBLE_RE = re.compile(
+    r"^(?:(?:sure[,!.]?\s+)?here(?:'s| is) the rephrased (?:paragraph|text|passage)\s*:\s*)",
+    re.IGNORECASE,
+)
+
+
+def strip_preamble(text):
+    return _PREAMBLE_RE.sub("", " ".join(text.strip().split())).strip()
 
 
 def is_heading(paragraph):
@@ -97,6 +105,11 @@ def _mock_rephrase(paragraphs, key):
 def generate_versions(c):
     """Stage stamp_versions: generate all K KGW-watermarked paragraph-by-paragraph rephrasings for each STAMP work."""
     works = read_jsonl(out(c, "works", "stamp_works.jsonl"))
+    if not works:
+        p = out(c, "p1_stamp", "versions.jsonl")
+        write_jsonl(p + ".tmp", [])
+        os.replace(p + ".tmp", p)
+        return
     gamma, delta = c["stamp_gamma"], c["stamp_delta"]
 
     if c.get("p1_mock_gen"):
@@ -137,14 +150,25 @@ def generate_versions(c):
             for pi, para in enumerate(w["paragraphs"]) if not is_heading(para)]
     my_idx = sorted(range(len(flat)), key=lambda i: len(flat[i][4]))[rank::world]
     torch.manual_seed(c["stamp_key_seed"] + 100 + rank)
+    ckpt_path = out(c, "p1_stamp", f"versions.partial_rank{rank}.jsonl")
     res = {}
+    if os.path.exists(ckpt_path):
+        for row in read_jsonl(ckpt_path):
+            res[int(row["i"])] = row["text"]
+        if rank == 0:
+            print(f"[stamp_versions] resumed {len(res)}/{len(my_idx)} paragraphs on rank 0", flush=True)
+    todo = [i for i in my_idx if i not in res]
+    eos_ids = list(dict.fromkeys(
+        i for i in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot_id|>"))
+        if isinstance(i, int) and i >= 0
+    ))
     base_bs = c["p1_gen_batch"]
     pos, batch_n = 0, 0
-    while pos < len(my_idx):
+    while pos < len(todo):
         # Adapt batch size down on long paragraphs to prevent OOM
-        cur_words = len(flat[my_idx[pos]][4].split())
+        cur_words = len(flat[todo[pos]][4].split())
         bs = max(2, base_bs // 4) if cur_words > 400 else (max(4, base_bs // 2) if cur_words > 220 else base_bs)
-        idxs = my_idx[pos:pos + bs]
+        idxs = todo[pos:pos + bs]
         pos += len(idxs)
         batch_n += 1
         prompts = [tok.apply_chat_template(
@@ -157,13 +181,19 @@ def generate_versions(c):
         lp = LogitsProcessorList([KGWBatchLogitsProcessor([flat[i][3] for i in idxs], vocab_size, gamma, delta)])
         with torch.inference_mode():
             gen = model.generate(**enc, do_sample=True, temperature=0.7, top_p=0.95,
-                                 max_new_tokens=max_new, logits_processor=lp, pad_token_id=tok.pad_token_id)
+                                 max_new_tokens=max_new, logits_processor=lp,
+                                 eos_token_id=eos_ids, pad_token_id=tok.pad_token_id)
         texts = tok.batch_decode(gen[:, in_len:], skip_special_tokens=True)
+        new_rows = []
         for i, txt in zip(idxs, texts):
-            cleaned = " ".join(txt.strip().split())
-            res[i] = cleaned or flat[i][4]
+            cleaned = strip_preamble(txt)
+            val = cleaned or flat[i][4]
+            res[i] = val
+            new_rows.append(dict(i=i, text=val))
+        with open(ckpt_path, "a") as f:
+            f.writelines(json.dumps(r) + "\n" for r in new_rows)
         if rank == 0 and batch_n % 50 == 0:
-            print(f"[stamp_versions] {pos}/{len(my_idx)} paragraphs on rank 0", flush=True)
+            print(f"[stamp_versions] {len(res)}/{len(my_idx)} paragraphs on rank 0", flush=True)
 
     if world > 1:
         parts = [None] * world
@@ -192,6 +222,8 @@ def generate_versions(c):
         os.replace(p + ".tmp", p)
     if world > 1:
         dist.barrier()
+    if os.path.exists(ckpt_path):
+        os.remove(ckpt_path)
     if init_pg:
         dist.destroy_process_group()
 
@@ -229,10 +261,21 @@ def paired_ttest_clipped(diffs, clip_frac=0.05):
 
 def evaluate(c, m):
     """Stage stamp_eval: score all K versions per work; write per-document ranks, per-work diffs, and t-test JSON."""
+    versions = read_jsonl(out(c, "p1_stamp", "versions.jsonl"))
+    if not versions:
+        for fn, hdr in ((f"{m}_ranks.csv", RANK_COLS), (f"{m}_per_work.csv", PER_WORK_COLS)):
+            fp = ev(c, "stamp", fn)
+            with open(fp + ".tmp", "w", newline="") as f:
+                csv.writer(f).writerow(hdr)
+            os.replace(fp + ".tmp", fp)
+        tf = ev(c, "stamp", f"{m}_ttest.json")
+        with open(tf + ".tmp", "w") as f:
+            json.dump(dict(model=m, n_works=0, K=0), f, indent=1)
+        os.replace(tf + ".tmp", tf)
+        return
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m, checkpoint=c["checkpoint"] or None)
     scorer_kw = {k: s[k] for k in ("feats", "head", "pad", "width", "device")}
-    versions = read_jsonl(out(c, "p1_stamp", "versions.jsonl"))
     prefix_ids = encode(c, c["eos"] + "\n")
     B = c["block"]
 

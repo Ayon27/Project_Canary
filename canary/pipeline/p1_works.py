@@ -2,6 +2,8 @@
 import os
 import random
 
+import xxhash
+
 from .. import utils
 from ..config import OUTPUT_ROOT
 from ..data import dataset
@@ -38,6 +40,18 @@ def excluded_article_indices(c):
 
 
 def run(c):
+    n_mem, n_ho = c["stamp_n_works"], c["stamp_n_heldout"]
+    if n_mem == 0 and n_ho == 0:
+        write_json(out(c, "works", "p1_selection_log.json"), dict(
+            stamp_members=0, stamp_heldout=0, stamp_K=c["stamp_K"],
+            p1_exclude_runs=list(c.get("p1_exclude_runs", ())),
+        ))
+        write_jsonl(out(c, "works", "stamp_heldout.jsonl"), [])
+        p = out(c, "works", "stamp_works.jsonl")
+        write_jsonl(p + ".tmp", [])
+        os.replace(p + ".tmp", p)
+        return
+
     D = dataset(c)
     articles, B = D.train_articles(), c["block"]
     title = lambda k: articles[k][0].strip(" =\n")
@@ -48,22 +62,23 @@ def run(c):
     lens = _max_token_lens(c, [" ".join(sents[k]) for k in ok], extra_pad=2)
     eligible = [k for k, n in zip(ok, lens) if n + c["length_margin"] <= B]
 
-    # Skip articles sharing a long row with another article (same leakage filter as works.py).
+    # Skip articles sharing a long row with another article (hash rows to bound PG-19 RAM ~10x).
     owner, shared = {}, set()
     for k, a in enumerate(articles):
         for r in {r.strip() for r in a}:
-            if owner.setdefault(r, k) != k:
-                shared.add(r)
+            h = xxhash.xxh64_intdigest(r.encode("utf-8"))
+            if owner.setdefault(h, k) != k:
+                shared.add(h)
 
     rng = random.Random(c["p1_selection_seed"])
     rng.shuffle(eligible)
-    n_mem, n_ho = c["stamp_n_works"], c["stamp_n_heldout"]
     need = n_mem + n_ho
     chosen, rejected = [], []
     for k in eligible:
         if len(chosen) == need:
             break
-        rows = list({r.strip() for r in D.work_rows(articles[k])} & shared)
+        rows = [r for r in {r.strip() for r in D.work_rows(articles[k])}
+                if xxhash.xxh64_intdigest(r.encode("utf-8")) in shared]
         (rejected if rows and max(_max_token_lens(c, rows)) >= c["min_leak_tokens"] else chosen).append(k)
     assert len(chosen) == need, f"only {len(chosen)} usable disjoint works (need {need})"
 

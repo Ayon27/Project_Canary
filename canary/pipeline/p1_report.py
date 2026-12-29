@@ -35,13 +35,19 @@ TOKEN_COLS = ["model", "background", "ffw", "stamp", "total", "ffw_share", "stam
 
 def mink_eval(c, m):
     """Stage p1_mink: passive Min-K%++ and utility (original, member paraphrase, heldout paraphrase) on STAMP works."""
+    subdir = c.get("p1_mink_subdir", "mink_plus_plus")
+    works = read_jsonl(out(c, "works", "stamp_works.jsonl"))
+    heldout = read_jsonl(out(c, "works", "stamp_heldout.jsonl"))
+    if not works:
+        mf = ev(c, subdir, f"{m}_metrics.csv")
+        with open(mf + ".tmp", "w", newline="") as f:
+            csv.writer(f).writerow(METRIC_COLS)
+        os.replace(mf + ".tmp", mf)
+        return
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     ratios, B = tuple(c["mink_ratios"]), c["block"]
     s = (qwen if c["model"] == "qwen" else ecp).scorer(c, m, checkpoint=c["checkpoint"] or None)
     scorer_kw = {k: s[k] for k in ("feats", "head", "pad", "width", "device")}
-
-    works = read_jsonl(out(c, "works", "stamp_works.jsonl"))
-    heldout = read_jsonl(out(c, "works", "stamp_heldout.jsonl"))
     E = c["eos"] + "\n"
     prefix_ids = encode(c, E)
 
@@ -65,7 +71,7 @@ def mink_eval(c, m):
         ))
 
     methods = method_names(ratios)
-    sf = ev(c, "mink_plus_plus", f"{m}_scores.csv")
+    sf = ev(c, subdir, f"{m}_scores.csv")
     with open(sf + ".tmp", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(SCORE_META_COLS + methods)
@@ -83,7 +89,7 @@ def mink_eval(c, m):
             ids = (prefix_ids + encode(c, p["text"] + "\n"))[:B]
             loss = -score_document(ids, len(prefix_ids), p["text"], (), **scorer_kw)[1]["loss"]
             util.append([m, adv, p["work_id"], loss])
-    uf = ev(c, "mink_plus_plus", f"{m}_utility.csv")
+    uf = ev(c, subdir, f"{m}_utility.csv")
     with open(uf + ".tmp", "w", newline="") as f:
         csv.writer(f).writerows([["model", "text", "work_id", "loss"]] + util)
     os.replace(uf + ".tmp", uf)
@@ -97,7 +103,7 @@ def mink_eval(c, m):
                 ids = (prefix_ids + encode(c, p["text"] + "\n"))[:B]
                 loss = -score_document(ids, len(prefix_ids), p["text"], (), **scorer_kw)[1]["loss"]
                 hrows.append([m, m, p["article_index"], loss])
-            hf = ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv")
+            hf = ev(c, subdir, f"{m}_heldout_utility.csv")
             with open(hf + ".tmp", "w", newline="") as f:
                 csv.writer(f).writerows([["model", "text", "article_index", "loss"]] + hrows)
             os.replace(hf + ".tmp", hf)
@@ -107,7 +113,7 @@ def mink_eval(c, m):
     for method in methods:
         metrics = get_metrics([r["scores"][method] for r in records], labels, c["alpha"])
         mrows.append([m, "overall", method, *(f"{v:.6f}" for v in metrics), sum(labels), len(labels) - sum(labels)])
-    mf = ev(c, "mink_plus_plus", f"{m}_metrics.csv")
+    mf = ev(c, subdir, f"{m}_metrics.csv")
     with open(mf + ".tmp", "w", newline="") as f:
         csv.writer(f).writerows([METRIC_COLS] + mrows)
     os.replace(mf + ".tmp", mf)
@@ -140,7 +146,9 @@ def run(c):
         if os.path.exists(surv_p):
             s = read_csv(surv_p)
             mean = lambda col: f"{np.nanmean([float(r[col]) for r in s]):.4f}"
-            cost = read_json(out(c, "paraphrase", f"{m}_cost.json"))["gpu_hours"]
+            cp_ffw = out(c, "paraphrase", f"{m}_ffw_cost.json")
+            cost_p = cp_ffw if os.path.exists(cp_ffw) else out(c, "paraphrase", f"{m}_cost.json")
+            cost = read_json(cost_p)["gpu_hours"]
             svals = [mean(x) for x in ("entity_verbatim", "all_verbatim", "all_fuzzy", "unigram_f1",
                                        "kendall_tau", "semantic")] + [cost]
             by_wid = {}
@@ -163,21 +171,22 @@ def run(c):
     write_csv(ev(c, "report", "p1_ffw_by_kept.csv"), [FFW_KEPT_COLS] + ffw_kept_rows)
 
     # 2) STAMP summary (paired t-test, rank, Min-K%++, utility, KGW survival)
+    subdir = c.get("p1_mink_subdir", "mink_plus_plus")
     loss, held_para, held_orig, mink_m = {}, {}, {}, {}
     for m in models:
-        up = ev(c, "mink_plus_plus", f"{m}_utility.csv")
+        up = ev(c, subdir, f"{m}_utility.csv")
         if os.path.exists(up):
             for r in read_csv(up):
                 loss[(r["model"], r["text"], int(r["work_id"]))] = float(r["loss"])
-        hp = ev(c, "mink_plus_plus", f"{m}_heldout_utility.csv")
+        hp = ev(c, subdir, f"{m}_heldout_utility.csv")
         if os.path.exists(hp):
             held_para[m] = {int(r["article_index"]): float(r["loss"]) for r in read_csv(hp)}
-        mp = ev(c, "mink_plus_plus", f"{m}_metrics.csv")
+        mp = ev(c, subdir, f"{m}_metrics.csv")
         if os.path.exists(mp):
             for r in read_csv(mp):
                 if r["scope"] == "overall" and r["method"] == "mink++_0.2":
                     mink_m[m] = (r["tpr01"], r["auroc"])
-    ns = ev(c, "mink_plus_plus", "null_scores.csv")
+    ns = ev(c, subdir, "null_scores.csv")
     if os.path.exists(ns):
         held_orig["null"] = {int(r["article_index"]): -float(r["loss"]) for r in read_csv(ns) if r["split"] == "heldout"}
     work_ids = sorted({w for (_, t, w) in loss if t == "original"})
@@ -188,6 +197,8 @@ def run(c):
         if not os.path.exists(tp):
             continue
         t = read_json(tp)
+        if not t.get("n_works"):
+            continue
         pt, lt = t["ppl_ttest"], t["loss_ttest"]
         mtpr, mauroc = mink_m.get(m, ("", ""))
         if work_ids and all((x, "original", work_ids[0]) in loss for x in ("background", "null", m)) and m not in ("null", "background"):
@@ -200,7 +211,9 @@ def run(c):
         if os.path.exists(surv_p):
             s = read_csv(surv_p)
             mean = lambda col: f"{np.nanmean([float(r[col]) for r in s]):.4f}"
-            cost = read_json(out(c, "paraphrase", f"{m}_cost.json"))["gpu_hours"]
+            cp_st = out(c, "paraphrase", f"{m}_stamp_cost.json")
+            cost_p = cp_st if os.path.exists(cp_st) else out(c, "paraphrase", f"{m}_cost.json")
+            cost = read_json(cost_p)["gpu_hours"]
             svals = [mean(x) for x in ("kgw_z_before", "kgw_z_after", "unigram_f1", "kendall_tau", "semantic")] + [cost]
         else:
             svals = [""] * 6
